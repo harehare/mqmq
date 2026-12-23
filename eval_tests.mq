@@ -1025,3 +1025,34 @@ end
 def test_eval_mq_0_12_errors(query):
   assert_eq(try: _run(query, None) catch: "err", "err")
 end
+
+# `as` after an assignment binds the whole statement, which passes the piped
+# value through, so the right-hand side is what gets stored.
+# @parametrize([
+#   ["5 | var a = 0 | a = 2 as b | [a, b]", [2, 5]],
+#   ["5 | var a = 1 | a += 2 as b | [a, b]", [3, 5]],
+#   ["5 | var a = [0] | a[0] = 2 as b | [a, b]", [[2], 5]],
+#   ["5 | var a = {k: 1} | a.k += 2 as b | [a, b]", [{k: 3}, 5]],
+#   ["5 | var a = 0 | a = do 2 end as b | [a, b]", [2, 5]],
+#   ["5 | var a = 0 | if (true): a = 2 as b | [a, b]", [2, 5]],
+#   ["5 | var a = 0 | a = (2 as b) | [a, b]", [5, 2]],
+#   ["5 | let a = 2 as b | [a, b]", [5, 2]],
+#   ["5 | (1 as x) as y | [x, y]", [1, 5]],
+#   ["5 | if (true): 1 as x as y | [x, y]", [1, 5]],
+# ])
+def test_eval_alias_binding(query, expected):
+  assert_eq(_run(query, None), expected)
+end
+
+# @parametrize([
+#   ["1 as x as y"],
+#   ["(1 as x as y)"],
+#   ["len([1]) as x as y"],
+#   ["let a = 2 as b as c"],
+#   ["var a = 0 | a = 2 as b as c"],
+#   ["do 1 end as x as y"],
+#   ["foreach (i, [1]): i end as x as y"],
+# ])
+def test_eval_alias_errors(query):
+  assert_eq(try: _run(query, None) catch: "err", "err")
+end
