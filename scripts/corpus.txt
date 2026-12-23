@@ -159,3 +159,40 @@ join_by([{id: 2, name: "bob"}], [{uid: 2, age: 30}], "id", "uid")
 join_by([{id: 1}, {id: 2}], [{uid: 2}], "id", "uid", "anti")
 structural_diff("# Install\n", "# Installation\n") | map(fn(e): e["kind"];)
 to_mdast("# Hi") | self["children"][0]["type"]
+import "html" as html | 1
+5 | include "html" as saved | saved
+5 | include "html" as saved | [saved, self]
+5 | import "html" as s | s
+5 | import "html" as a as b | b
+5 | import "html" as a as b | a
+5 | import "html" as a as b as c
+5 | include "html" as a as b
+5 | [import "html" as x, 1]
+5 | let v = include "html" as x | [v, x]
+5 | let v = import "html" as x | v
+5 | if (true): include "html" else: 1
+5 | include "html" + 1
+import "json" | json::json_parse("[1]")
+import "json" as j | j::json_parse("[1]")
+import "json" as j | "[1]" | j::json_parse
+import "json" as j | map(["[1]"], j::json_parse)
+import "csv" | "a\n1" | csv::csv_parse(true)
+import "toml" as t | t::toml_parse("a = 1")
+import "yaml" | yaml::yaml_parse("a: 1")
+import "json" | {a: [1]} | json::json_stringify()
+import "toon" | toon::toon_stringify({a: 1})
+import "cbor" | cbor::cbor_parse(cbor::cbor_stringify([1, 2]))
+import "yaml" | yaml::yaml_stringify({a: 1})
+import "xml" | "<a x='1'>t</a>" | xml::xml_parse | xml::xml_stringify
+import "json" | json::json_try_parse("[1]")
+import "toml" | toml::toml_try_parse("a = 1")
+import "toon" | toon::toon_parse("a: 1")
+import "csv" | "a|1" | csv::psv_parse(false)
+import "csv" | csv::csv_parse_with_delimiter("a;1", ";", false)
+import "json" | {a: 1} | json::json_pointer_get("/a")
+import "json" | json::json_diff({a: 1}, {a: 2})
+import "json" | {a: 1} | json::json_pointer_set("/a", 2)
+import "xml" | "<a x='1'>t</a>" | xml::xml_parse | xml::xml_text
+import "csv" | [{a: 1}] | csv::csv_stringify(",")
+import "toml" | toml::toml_stringify({a: 1})
+import "json" as j | map(["[1]", "[2]"], j::json_parse)

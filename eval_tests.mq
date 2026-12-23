@@ -1044,6 +1044,50 @@ def test_eval_alias_binding(query, expected):
   assert_eq(_run(query, None), expected)
 end
 
+# A standard-module directive passes the value through. `as` after `include`
+# binds it; the first `as` of an `import` only names the module.
+# @parametrize([
+#   ["import \"html\" as html | 1", 1],
+#   ["5 | include \"html\" as saved | saved", 5],
+#   ["5 | include \"html\" as saved | [saved, self]", [5, 5]],
+#   ["5 | import \"html\" as a as b | b", 5],
+# ])
+def test_eval_module_alias(query, expected):
+  assert_eq(_run(query, None), expected)
+end
+
+# @parametrize([
+#   ["5 | import \"html\" as s | s"],
+#   ["5 | import \"html\" as a as b | a"],
+#   ["5 | import \"html\" as a as b as c"],
+#   ["5 | include \"html\" as a as b"],
+#   ["5 | include \"html\" as"],
+# ])
+def test_eval_module_alias_errors(query):
+  assert_eq(try: _run(query, None) catch: "err", "err")
+end
+
+# `import` / `include` are expressions, and standard data-format module
+# functions can be called by module name or by the import's alias.
+# @parametrize([
+#   ["5 | [import \"html\" as x, 1]", [5, 1]],
+#   ["5 | let v = include \"html\" as x | [v, x]", [5, 5]],
+#   ["5 | let v = import \"html\" as x | v", 5],
+#   ["5 | if (true): include \"html\" else: 1", 5],
+#   ["5 | include \"html\" + 1", 6],
+#   ["import \"json\" | json::json_parse(\"[1]\")", [1]],
+#   ["import \"json\" as j | j::json_parse(\"[1]\")", [1]],
+#   ["import \"json\" as j | \"[1]\" | j::json_parse", [1]],
+#   ["import \"json\" as j | map([\"[1]\"], j::json_parse)", [[1]]],
+#   ["import \"json\" | {a: 1} | json::json_pointer_get(\"/a\")", 1],
+#   ["import \"csv\" | \"a\\n1\" | csv::csv_parse(true)", [{a: "1"}]],
+#   ["import \"toml\" as t | t::toml_parse(\"a = 1\")", {a: 1}],
+#   ["import \"yaml\" | yaml::yaml_parse(\"a: 1\")", {a: 1}],
+# ])
+def test_eval_standard_modules(query, expected):
+  assert_eq(_run(query, None), expected)
+end
+
 # @parametrize([
 #   ["1 as x as y"],
 #   ["(1 as x as y)"],

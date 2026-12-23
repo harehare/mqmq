@@ -9,3 +9,4 @@ upper("hi")
 lower("HI")
 min([3,1,2])
 max([3,1,2])
+5 | [include "html" as x, x]

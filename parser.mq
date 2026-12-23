@@ -82,8 +82,9 @@ end
 # ── public entry point ────────────────────────────────────────────────────────
 
 # Parse a token list produced by lex() and return the root AST node.
-def mq_parse(tokens):
-  let r = _parse_pipe_list(tokens, 0)
+def mq_parse(source_tokens):
+  let tokens = _resolve_module_aliases(source_tokens)
+  | let r = _parse_pipe_list(tokens, 0)
   | let pos = r[:pos]
   # A final `;` or `end` may close the program, as in mq.
   | let tail = if (_at_op(tokens, pos, ";") || (tokens[pos][:t] == "kw" && tokens[pos][:v] == "end")): pos + 1 else: pos
@@ -164,10 +165,6 @@ def _parse_stmt(toks, pos):
       let v = tok[:v]
       | if (v == "let"):   _parse_let(toks, pos)
         elif (v == "var"): _parse_var_decl(toks, pos)
-        # `import "html"` / `include "x"`: the host standard modules are
-        # always available, so the statement leaves the value unchanged.
-        elif ((v == "import" || v == "include") && toks[pos + 1][:t] == "str"):
-          {node: {kind: "self"}, pos: pos + 2}
         elif (_EXPR_STMT_KWS[v] == true || v == "if" || v == "do"):
           _parse_alias(toks, _parse_block_stmt(toks, pos))
         else: _parse_expr(toks, pos)
@@ -180,11 +177,16 @@ def _parse_stmt(toks, pos):
       _parse_expr(toks, pos)
 end
 
+# True when `as name` starts at pos.
+def _at_alias(toks, pos):
+  let tok = toks[pos]
+  | tok[:t] == "ident" && tok[:v] == "as" && toks[pos + 1][:t] == "ident"
+end
+
 # `expr as name` binds wherever an expression ends: an argument, a list item, an
 # initializer or a branch.
 def _parse_alias(toks, r):
-  let tok = toks[r[:pos]]
-  | if (tok[:t] == "ident" && tok[:v] == "as" && toks[r[:pos] + 1][:t] == "ident"):
+  if (_at_alias(toks, r[:pos])):
       {node: {kind: "let", name: toks[r[:pos] + 1][:v], val: r[:node]}, pos: r[:pos] + 2}
     else: r
 end
@@ -739,6 +741,35 @@ def _parse_call_args(toks, pos):
   | {args: list[:items], pos: _expect_op(toks, list[:pos], ")")}
 end
 
+# `import "html"` / `include "x"`: the host standard modules are always
+# available, so the expression leaves the value unchanged. As in mq, the first
+# `as` of an import names the module, not a variable; a later `as` (or one after
+# an include) binds the value, like after any expression.
+def _parse_module_directive(toks, pos):
+  let named = toks[pos][:v] == "import" && _at_alias(toks, pos + 2)
+  | {node: {kind: "self"}, pos: if (named): pos + 4 else: pos + 2}
+end
+
+# Rewrite `alias::name` to `module::name` for every `import "module" as alias`.
+# String interpolations are parsed separately and do not see these aliases.
+def _resolve_module_aliases(toks):
+  if (!any(toks, fn(tok): tok[:t] == "kw" && tok[:v] == "import" end)): toks
+  else do
+    var aliases = {}
+    | var out = []
+    | var i = 0
+    | while (i < len(toks)):
+        let tok = toks[i]
+        | if (tok[:t] == "kw" && tok[:v] == "import" && toks[i + 1][:t] == "str" && _at_alias(toks, i + 2)):
+            aliases = set(aliases, toks[i + 3][:v], toks[i + 1][:v])
+        | let target = if (tok[:t] == "ident" && toks[i + 1][:v] == "::"): aliases[tok[:v]] else: None
+        | out += [if (target == None): tok else: set(tok, "v", target)]
+        | i += 1
+      end
+    | out
+  end
+end
+
 # ── primary ────────────────────────────────────────────────────────────────────
 
 def _parse_primary(toks, pos):
@@ -771,6 +802,8 @@ def _parse_primary(toks, pos):
       {node: {kind: "none"},               pos: pos + 1}
     elif (t == "atom"):
       {node: {kind: "atom", name: tok[:v]}, pos: pos + 1}
+    elif (t == "kw" && (tok[:v] == "import" || tok[:v] == "include") && toks[pos + 1][:t] == "str"):
+      _parse_module_directive(toks, pos)
     elif (t == "kw" && tok[:v] == "fn" && _at_op(toks, pos + 1, ":")):
       _parse_implicit_fn(toks, pos)
     elif ((t == "kw" && tok[:v] == "fn") || (t == "op" && tok[:v] == "->")):

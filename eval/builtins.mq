@@ -18,6 +18,12 @@
 
 import "yaml"
 | import "html"
+| import "json"
+| import "toml"
+| import "xml"
+| import "csv"
+| import "toon"
+| import "cbor"
 | import "eval/call" as call
 |
 
@@ -189,6 +195,13 @@ let _BY_COUNT = {
 # one. Built-ins with optional arguments or their own handling of a missing
 # receiver (`take`, `join`, `head`, `to_h`, `to_code`, ...) are not listed.
 let _RECEIVER_ARITY = {
+  "json::json_pointer_to_path": 2, "json::json_pointer_get": 2, "json::json_pointer_has": 2,
+  "json::json_pointer_set": 3, "json::json_pointer_del": 2, "json::json_diff": 2,
+  "json::json_patch": 2, "json::json_merge_patch": 2, "json::merge3": 3,
+  "xml::xml_find_all": 2, "xml::xml_find": 2, "xml::xml_attr": 2,
+  "csv::csv_needs_quote": 2, "csv::csv_parse_with_delimiter": 3, "csv::csv_parse": 2,
+  "csv::tsv_parse": 2, "csv::psv_parse": 2, "csv::csv_stringify": 2,
+  "csv::constant_fill": 2, "csv::sort_rows": 2,
   "map": 2, "filter": 2, "flat_map": 2, "sort_by": 2, "group_by": 2, "each": 2, "any": 2, "all": 2,
   "split": 2, "contains": 2, "starts_with": 2, "ends_with": 2, "regex_match": 2, "get": 2, "del": 2,
   "push": 2, "attr": 2, "zip": 2, "select": 2, "fold": 3, "replace": 3, "gsub": 3, "set": 3,
@@ -599,6 +612,63 @@ def _library_builtin(name):
   else: None
 end
 
+# Functions of the standard data-format modules, called as `json::json_parse`.
+def _module_builtin(name):
+  if (false): None
+  elif (name == "json::json_parse"): _one(json::json_parse)
+  elif (name == "json::json_try_parse"): _one(json::json_try_parse)
+  elif (name == "json::json_stringify"): _one_or_two(json::json_stringify)
+  elif (name == "json::json_pointer_to_path"): _two(json::json_pointer_to_path)
+  elif (name == "json::json_pointer_from_path"): _one(json::json_pointer_from_path)
+  elif (name == "json::json_pointer_get"): _two(json::json_pointer_get)
+  elif (name == "json::json_pointer_has"): _two(json::json_pointer_has)
+  elif (name == "json::json_pointer_set"): _by_count(json::json_pointer_set)
+  elif (name == "json::json_pointer_del"): _two(json::json_pointer_del)
+  elif (name == "json::json_diff"): _by_count(json::json_diff)
+  elif (name == "json::json_patch"): _two(json::json_patch)
+  elif (name == "json::json_merge_patch"): _two(json::json_merge_patch)
+  elif (name == "json::merge3"): _by_count(json::merge3)
+  elif (name == "json::json_to_markdown_table"): _one(json::json_to_markdown_table)
+  elif (name == "json::to_frontmatter"): _one(json::to_frontmatter)
+  elif (name == "yaml::yaml_parse"): _one(yaml::yaml_parse)
+  elif (name == "yaml::yaml_try_parse"): _one(yaml::yaml_try_parse)
+  elif (name == "yaml::yaml_stringify"): _one(yaml::yaml_stringify)
+  elif (name == "yaml::yaml_to_markdown_table"): _one(yaml::yaml_to_markdown_table)
+  elif (name == "yaml::yaml_to_json"): _one(yaml::yaml_to_json)
+  elif (name == "yaml::to_frontmatter"): _one(yaml::to_frontmatter)
+  elif (name == "toml::toml_parse"): _one(toml::toml_parse)
+  elif (name == "toml::toml_try_parse"): _one(toml::toml_try_parse)
+  elif (name == "toml::toml_stringify"): _one(toml::toml_stringify)
+  elif (name == "toml::toml_to_json"): _one(toml::toml_to_json)
+  elif (name == "toml::toml_to_markdown_table"): _one(toml::toml_to_markdown_table)
+  elif (name == "toml::to_frontmatter"): _one(toml::to_frontmatter)
+  elif (name == "xml::xml_parse"): _one(xml::xml_parse)
+  elif (name == "xml::xml_try_parse"): _one(xml::xml_try_parse)
+  elif (name == "xml::xml_stringify"): _one(xml::xml_stringify)
+  elif (name == "xml::xml_to_markdown_table"): _one(xml::xml_to_markdown_table)
+  elif (name == "xml::xml_find_all"): _two(xml::xml_find_all)
+  elif (name == "xml::xml_find"): _two(xml::xml_find)
+  elif (name == "xml::xml_attr"): _two(xml::xml_attr)
+  elif (name == "xml::xml_text"): _one(xml::xml_text)
+  elif (name == "xml::xml_to_json"): _one(xml::xml_to_json)
+  elif (name == "csv::csv_needs_quote"): _two(csv::csv_needs_quote)
+  elif (name == "csv::csv_parse_with_delimiter"): _by_count(csv::csv_parse_with_delimiter)
+  elif (name == "csv::csv_parse"): _two(csv::csv_parse)
+  elif (name == "csv::tsv_parse"): _two(csv::tsv_parse)
+  elif (name == "csv::psv_parse"): _two(csv::psv_parse)
+  elif (name == "csv::csv_stringify"): _two(csv::csv_stringify)
+  elif (name == "csv::csv_to_markdown_table"): _one(csv::csv_to_markdown_table)
+  elif (name == "csv::csv_to_json"): _one(csv::csv_to_json)
+  elif (name == "csv::constant_fill"): _by_count(csv::constant_fill)
+  elif (name == "csv::sort_rows"): _by_count(csv::sort_rows)
+  elif (name == "toon::toon_stringify"): _one(toon::toon_stringify)
+  elif (name == "toon::toon_parse"): _one(toon::toon_parse)
+  elif (name == "toon::toon_try_parse"): _one(toon::toon_try_parse)
+  elif (name == "cbor::cbor_parse"): _one(cbor::cbor_parse)
+  elif (name == "cbor::cbor_stringify"): _one(cbor::cbor_stringify)
+  else: None
+end
+
 # ── lookup ───────────────────────────────────────────────────────────────────
 
 # The implementation of a built-in, or None for a name that is not one.
@@ -623,7 +693,8 @@ def _builtin_lookup(name):
       end
     elif (_BY_COUNT[name] != None): _by_count(_BY_COUNT[name])
     else do
-      let library = _library_builtin(name)
+      let library = if (contains(name, "::")): _module_builtin(name) else: None
+      | let library = if (library != None): library else: _library_builtin(name)
       | if (library != None): library else: _special_builtin(name)
     end
 end
