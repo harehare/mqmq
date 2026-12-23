@@ -16,6 +16,7 @@
 - Selectors return arrays instead of streaming nodes.
 - No file-based `import` / `include` inside a query.
 - `|=` selector-path assignment is not implemented (`xs[i] += 1` and `d[:a][:b] = v` are).
+- A name bound with `as` inside a literal or a call argument is not visible outside it, or to the items after it.
 - Statements must be `|`-chained, except directly after a block closed by `end` (or a `def` closed by `;`), as in mq.
 - No `yield`; no `:sh`; no built-ins that touch the host (files, network, processes, stdin, `halt`).
 - A function passed to a forwarded built-in must take exactly the arguments the built-in supplies.

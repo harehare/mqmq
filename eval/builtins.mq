@@ -213,7 +213,8 @@ let _RECEIVER_ARITY = {
   "to_definition": 3, "to_footnote": 2, "to_image": 3, "to_link": 3, "to_md_table_cell": 3,
   "to_number_or": 2, "token_compress": 2, "top_by": 3, "translate": 3, "truncate": 3,
   "unicode_normalize": 2, "union": 2, "unique_by": 2, "unpack": 2, "update": 2, "update_path": 3,
-  "walk": 2, "with_entries": 2, "word_wrap": 2, "xor": 2, "zfill": 2
+  "walk": 2, "with_entries": 2, "word_wrap": 2, "xor": 2, "zfill": 2, "in": 2,
+  "structural_diff": 2
 }
 |
 # ── built-ins with their own handling ────────────────────────────────────────
@@ -265,15 +266,29 @@ def _partial(args, value, env):
     end)
 end
 
+# With three arguments the left array is the piped value.
 def _join_by(args, value, env):
-  if (len(args) == 4): join_by(args[0], args[1], args[2], args[3])
+  if (len(args) == 3): join_by(value, args[0], args[1], args[2])
+  elif (len(args) == 4): join_by(args[0], args[1], args[2], args[3])
   else: join_by(args[0], args[1], args[2], args[3], args[4])
+end
+
+# `stats_by` and `top_by` with their optional fourth argument. Shorter calls
+# take the usual three-argument path.
+def _stats_by(args, value, env):
+  stats_by(args[0], call::_hf(args[1], env, 1), call::_hf(args[2], env, 1), args[3])
+end
+
+def _top_by(args, value, env):
+  top_by(args[0], call::_hf(args[1], env, 1), args[2], call::_hf(args[3], env, 1))
 end
 
 # The implementation of a built-in that needs every argument, as
 # `fn(args, value, env)`, or None.
-def _variadic_builtin(name):
-  if (name == "comp"): _comp_fns
+def _variadic_builtin(name, n):
+  if (name == "stats_by" && n == 4): _stats_by
+  elif (name == "top_by" && n == 4): _top_by
+  elif (name == "comp"): _comp_fns
   elif (name == "juxt"): _juxt
   elif (name == "partial"): _partial
   elif (name == "join_by"): _join_by

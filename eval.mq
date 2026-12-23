@@ -149,7 +149,7 @@ def _comp_variadic_call(ast, impl):
 end
 
 def _comp_call(ast):
-  let variadic = builtins::_variadic_builtin(ast[:name])
+  let variadic = builtins::_variadic_builtin(ast[:name], len(ast[:args]))
   | if (variadic != None): _comp_variadic_call(ast, variadic)
     else: _comp_builtin_call(ast)
 end
@@ -580,11 +580,11 @@ end
 # The elements a `...x` contributes to an array literal, or a dict's entries to
 # a dict literal.
 def _spread_items(v):
-  if (is_array(v)): v else: error("Invalid types for \"array\", got " + type(v))
+  if (v == None): [] elif (is_array(v)): v else: error("Invalid types for \"array\", got " + type(v))
 end
 
 def _spread_entries(v):
-  if (is_dict(v)): entries(v) else: error("Invalid types for \"dict\", got " + type(v))
+  if (v == None): [] elif (is_dict(v)): entries(v) else: error("Invalid types for \"dict\", got " + type(v))
 end
 
 def _comp_arr_spread(ast):

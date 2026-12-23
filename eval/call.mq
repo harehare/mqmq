@@ -125,15 +125,18 @@ end
 
 # Apply a single-arg fn closure to one argument.
 def _apply1(fn_val, arg, env):
-  let p = if (len(fn_val[:params]) == 0): "_" else: fn_val[:params][0][:name]
-  | let call_env = set(fn_val[:env], p, arg)
-  | _call_body(fn_val, arg, call_env)
+  if (fn_val[:rest] == true): _call_variadic(fn_val, [arg], arg, env)
+  else do
+    let p = if (len(fn_val[:params]) == 0): "_" else: fn_val[:params][0][:name]
+    | let call_env = set(fn_val[:env], p, arg)
+    | _call_body(fn_val, arg, call_env)
+  end
 end
 
 # Left-fold arr with fn(acc, item), starting from init. (Backs `fold`; done by
 # hand with a while loop.)
 def _fold(arr, init, fn_val, env):
-  if (has(fn_val, "kind") && fn_val[:kind] == "fn" && len(arr) > 0) do
+  if (has(fn_val, "kind") && fn_val[:kind] == "fn" && fn_val[:rest] != true && len(arr) > 0) do
       let params = fn_val[:params]
       | let p1 = if (len(params) > 0): params[0][:name] else: "_"
       | let p2 = if (len(params) > 1): params[1][:name] else: "_"
@@ -163,17 +166,20 @@ end
 
 # Apply a two-arg fn closure.
 def _apply2(fn_val, a1, a2, env):
-  let params = fn_val[:params]
-  | let p1 = if (len(params) > 0): params[0][:name] else: "_"
-  | let p2 = if (len(params) > 1): params[1][:name] else: "_"
-  | let call_env = set(set(fn_val[:env], p1, a1), p2, a2)
-  | _call_body(fn_val, a1, call_env)
+  if (fn_val[:rest] == true): _call_variadic(fn_val, [a1, a2], a1, env)
+  else do
+    let params = fn_val[:params]
+    | let p1 = if (len(params) > 0): params[0][:name] else: "_"
+    | let p2 = if (len(params) > 1): params[1][:name] else: "_"
+    | let call_env = set(set(fn_val[:env], p1, a1), p2, a2)
+    | _call_body(fn_val, a1, call_env)
+  end
 end
 
 # `map(items, f)` for a function value `f`. A body of the form `item OP
 # <number>` reads only its parameter, so it needs no per-item environment.
 def _builtin_map(items, f, env):
-  if (has(f, "kind") && f[:kind] == "fn" && len(items) > 0) do
+  if (has(f, "kind") && f[:kind] == "fn" && f[:rest] != true && len(items) > 0) do
       let p = if (len(f[:params]) == 0): "_" else: f[:params][0][:name]
       | let body = f[:body]
       | if (ops::_is_item_literal_bin(body, p)) do
@@ -192,7 +198,7 @@ def _builtin_map(items, f, env):
 end
 
 def _builtin_filter(items, f, env):
-  if (has(f, "kind") && f[:kind] == "fn" && len(items) > 0) do
+  if (has(f, "kind") && f[:kind] == "fn" && f[:rest] != true && len(items) > 0) do
       let p = if (len(f[:params]) == 0): "_" else: f[:params][0][:name]
       | let body = f[:body]
       | if (ops::_is_item_literal_bin(body, p)) do
@@ -215,11 +221,12 @@ end
 
 # A host function standing in for an mqmq function value (anything else is
 # passed through). A user function takes as many arguments as it declares; a
-# built-in used as a value takes `hint`, the number the host calls it with.
+# built-in used as a value, or a function with a `*rest` parameter, takes
+# `hint`, the number the host calls it with.
 def _hf(f, env, hint):
   if (is_dict(f) && has(f, "kind") && f[:kind] == "fn") do
       let builtin = has(f, "body") && is_dict(f[:body]) && f[:body][:kind] == "builtin"
-      | let k = if (builtin): hint else: len(f[:params])
+      | let k = if (builtin || f[:rest] == true): hint else: len(f[:params])
       | if (k >= 3): fn(a, b, c): _call_user_fn(f, [a, b, c], None, env) end
         elif (k == 2): fn(a, b): _apply2(f, a, b, env) end
         else: fn(a): _apply1(f, a, env) end

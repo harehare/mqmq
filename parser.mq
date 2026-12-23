@@ -157,8 +157,13 @@ end
 
 # A statement, optionally followed by `as name`, which binds its value.
 def _parse_stmt(toks, pos):
-  let r = _parse_plain_stmt(toks, pos)
-  | let tok = toks[r[:pos]]
+  _parse_alias(toks, _parse_plain_stmt(toks, pos))
+end
+
+# `expr as name` binds wherever an expression ends: an argument, a list item, an
+# initializer or a branch.
+def _parse_alias(toks, r):
+  let tok = toks[r[:pos]]
   | if (tok[:t] == "ident" && tok[:v] == "as" && toks[r[:pos] + 1][:t] == "ident"):
       {node: {kind: "let", name: toks[r[:pos] + 1][:v], val: r[:node]}, pos: r[:pos] + 2}
     else: r
@@ -502,7 +507,7 @@ end
 
 # ── expression (operator precedence) ─────────────────────────────────────────
 
-def _parse_expr(toks, pos):  _parse_binary(toks, pos, 1) end
+def _parse_expr(toks, pos):  _parse_alias(toks, _parse_binary(toks, pos, 1)) end
 
 # List items that are a single value need no operator-precedence walk. Keep
 # the normal parser for anything followed by an operator or postfix access.
@@ -544,6 +549,7 @@ def _parse_binary(toks, pos, min_prec):
               {node: {kind: "num", val: to_number(rhs[:v])}, pos: cur + 2}
             elif (rhs[:t] == "ident" && after_rhs[:v] != "::" &&
                 after_rhs[:v] != "(" && after_rhs[:v] != "[" &&
+                after_rhs[:t] != "sel" && after_rhs[:t] != "dot" &&
                 !(after_rhs[:t] == "op" && after_rhs[:v] == "?") &&
                 _op_prec(after_rhs) < prec + 1):
               {node: {kind: "ident", name: rhs[:v]}, pos: cur + 2}
@@ -649,7 +655,7 @@ end
 # Nodes that `.key` can follow: `d.a`, `self.a`, `f().a`, `.h1.depth`.
 | let _KEY_BASES = {
   "ident": true, "self": true, "call": true, "apply": true, "idx": true,
-  "dkey": true, "slice": true, "sel": true, "pipe": true,
+  "dkey": true, "slice": true, "sel": true, "pipe": true, "dict": true,
 }
 |
 

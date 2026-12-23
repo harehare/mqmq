@@ -981,6 +981,37 @@ end
 #   ["[is_function(len), is_function(1)]", [true, false]],
 #   ["let f = comp(fn(x): x + 1;, fn(x): x * 2;) | f(3)", 7],
 #   ["let f = partial(fn(a, b, c): [a, b, c];, 1) | f(2, 3)", [1, 2, 3]],
+#   # Variadic callbacks collect their arguments into an array.
+#   ["map([1, 2], fn(*r): r;)", [[1], [2]]],
+#   ["map([1, 2], fn(a, *r): [a, r];)", [[1, []], [2, []]]],
+#   ["map([1, 2], partial(fn(x, y): x + y;, 10))", [11, 12]],
+#   ["filter([1, 2], fn(*r): r == [2];)", [2]],
+#   ["flat_map([1, 2], fn(*r): [r];)", [1, 2]],
+#   ["fold([1, 2], 0, fn(*r): r;)", [[0, 1], 2]],
+#   ["map_values({a: 1}, fn(*r): r;)", {a: [1]}],
+#   ["accumulate([1, 2], 0, fn(*r): r;)", [[0, 1], [[0, 1], 2]]],
+#   # Dot access as a right operand and on a dict literal.
+#   ["let d = {a: 2} | 1 + d.a", 3],
+#   ["let d = {a: 2} | 1 + d.\"a\"", 3],
+#   ["{a: 2}.a", 2],
+#   ["({a: 2}).a", 2],
+#   # A missing value spreads as empty.
+#   ["[1, ...None, 2]", [1, 2]],
+#   ["{a: 1, ...None}", {a: 1}],
+#   ["let d = {} | [1, ...d[\"a\"], 2]", [1, 2]],
+#   # `as` binds the expression it follows.
+#   ["5 | let y = 1 as x | [self, y, x]", [5, 5, 1]],
+#   ["5 | if (true): 2 as x else: 3 | [self, x]", [5, 2]],
+#   ["5 | [1 as x, 2]", [5, 2]],
+#   ["5 | {a: 1 as x}", {a: 5}],
+#   # Piped receivers.
+#   ["[1, 2] | in(2)", true],
+#   ["[{id: 2}] | join_by([{uid: 2}], \"id\", \"uid\")", [{id: 2, uid: 2}]],
+#   ["(to_markdown(\"# a\") | structural_diff(to_markdown(\"# a\"))) | len", 0],
+#   # Optional fourth arguments.
+#   ["top_by([1, 2, 3, 4], identity, 1, fn(x): x % 2;)", {"1": [3], "0": [4]}],
+#   ["stats_by([{k: 1, v: 2}], fn(r): r[\"k\"];, fn(r): r[\"v\"];, [\"sum\"])", [{group: "1", count: 1, sum: 2}]],
+#   ["to_hex(b\"\\0a\")", "0061"],
 # ])
 def test_eval_mq_0_12_syntax(query, expected):
   assert_eq(_run(query, None), expected)

@@ -271,6 +271,11 @@ def _lex_bytes(chars, i, n):
             next = pos + 4
             | _slice(chars, pos + 2, pos + 4)
           end
+          # A null byte has no string form, so `\0` is written as hex directly.
+          elif (chars[pos] == "\\" && pos + 1 < close && chars[pos + 1] == "0") do
+            next = pos + 2
+            | "00"
+          end
           elif (chars[pos] == "\\" && pos + 1 < close) do
             let esc = _decode_escape(chars, pos, n)
             | next = esc[:next]
