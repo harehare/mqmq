@@ -118,3 +118,44 @@ stream_range(1, 10) | take(3) | collect()
 to_coroutine([1,2,3,4]) | skip(2) | collect()
 to_coroutine([1,2,3,4]) | take_while(fn(x): x < 3 end) | collect()
 to_coroutine([1,2,3,4]) | skip_while(fn(x): x < 3 end) | collect()
+[1 | add(2), 3]
+{a: 1 | add(2), b: 2}
+let d = {a: {b: 1}} | d.a.b
+{a: 1} | self.a
+let d = {"a b": 1} | d."a b"
+{"a b": 1} | ."a b"
+let d = {a: [1, 2]} | d.a[1]
+let d = {a: fn(x): x + 1;} | d.a(1)
+let d = {name: 1, lang: 2} | [d.name, d.lang]
+var d = {a: 1} | d.a = 3 | d
+var d = {a: {b: 1}} | d.a.b += 3 | d
+let h = to_h("a", 2) | h.depth
+def f(k): fn(x): x + k; end f(1)(2)
+let d = {f: fn(x): x;} | get(d, "f")(7)
+def f(a, *r): r; f(1, 2, 3)
+def f(a, *r): [a, r]; 1 | f()
+let s = fn(*a): a; | s(1)
+def f(a, b = 2, *r): [a, b, r]; f(1)
+[...[1, 2], 3]
+let a = {x: 1} | {...a, y: 2}
+let a = [1] | [...a, ...a]
+[...1]
+{...[1]}
+s"$$${1}"
+b"abc"
+b"a\x00\n"
+[1e3, 1.5e-2, 2E+1]
+5 | 1 as x | [self, x]
+def f(): 2 as y | y; f()
+let in = 1 | in
+in([1, 2], 2)
+concat([[1, [2]], [3], 4])
+[is_finite(1), is_infinite(infinite()), is_function(1), is_function(len)]
+let f = complement(is_none) | f(1)
+let f = comp(fn(x): x + 1;, fn(x): x * 2;) | f(3)
+let f = juxt(first, last) | f([1, 2, 3])
+let f = partial(fn(a, b, c): [a, b, c];, 1) | f(2, 3)
+join_by([{id: 2, name: "bob"}], [{uid: 2, age: 30}], "id", "uid")
+join_by([{id: 1}, {id: 2}], [{uid: 2}], "id", "uid", "anti")
+structural_diff("# Install\n", "# Installation\n") | map(fn(e): e["kind"];)
+to_mdast("# Hi") | self["children"][0]["type"]

@@ -16,14 +16,15 @@ query string ─ lexer.mq ─▶ tokens ─ parser.mq ─▶ AST ─ eval.mq (co
 
 | Module | Role |
 |--------|------|
-| `lexer.mq`  | Tokenizer |
-| `parser.mq` | Recursive-descent parser |
+| `lexer.mq`, `lexer/`  | Tokenizer; string and bytes literals |
+| `parser.mq`, `parser/` | Recursive-descent parser; cursor helpers and patterns |
 | `eval.mq`   | Compiles the AST into closures once, then runs them |
+| `eval/`     | What the closures use: built-ins, function calls, operators, patterns, selectors |
 | `mqmq.mq`   | Entry point |
 
 ## Quick start
 
-Requires [mq](https://github.com/harehare/mq) v0.10.2 or later.
+Requires [mq](https://github.com/harehare/mq) v0.12.0 or later.
 
 ```sh
 git clone https://github.com/harehare/mqmq.git

@@ -1,0 +1,283 @@
+# mqmq/lexer/string.mq
+# String literals: escapes, `${ }` in `s"..."` and `\( )` in `"..."`.
+
+# Join a `[from, to)` slice of a char array back into a string. Indexing and
+# slicing a *string* by character position costs mq's host runtime O(position)
+# (it has to walk grapheme boundaries from the start each time), which makes a
+# naive character-at-a-time scan over the raw query string quadratic in its
+# length. `lex()` instead grapheme-splits the query into an array once up
+# front (array indexing is O(1)) and reassembles substrings with this helper.
+def _slice(chars, from, to):
+  join(chars[from:to], "")
+end
+
+# ── escape sequences ─────────────────────────────────────────────────────────
+
+let _HEX_DIGITS = {
+  "0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9,
+  "a": 10, "b": 11, "c": 12, "d": 13, "e": 14, "f": 15,
+  "A": 10, "B": 11, "C": 12, "D": 13, "E": 14, "F": 15,
+}
+|
+
+# Value of the hex digits chars[from..to-1], or None when one is not a digit.
+def _hex_value(chars, from, to):
+  var acc = 0
+  | var ok = to > from
+  | var i = from
+  | while (ok && i < to):
+      let d = _HEX_DIGITS[chars[i]]
+      | if (d == None): ok = false
+        else: acc = acc * 16 + d
+      | i += 1
+    end
+  | if (ok): acc else: None
+end
+
+# Decode the escape whose backslash is at chars[pos] (a character follows it)
+# as {text, next}: `\n`, `\t`, `\r`, `\xNN`, `\uNNNN` and `\u{N...}` name a
+# character, and any other escaped character stands for itself.
+def _decode_escape(chars, pos, n):
+  let e = chars[pos + 1]
+  | if (e == "n"): {text: "\n", next: pos + 2}
+    elif (e == "t"): {text: "\t", next: pos + 2}
+    elif (e == "r"): {text: "\r", next: pos + 2}
+    elif (e == "x" && pos + 4 <= n && _hex_value(chars, pos + 2, pos + 4) != None):
+      {text: implode([_hex_value(chars, pos + 2, pos + 4)]), next: pos + 4}
+    elif (e == "u" && pos + 2 < n && chars[pos + 2] == "{") do
+        var close = pos + 3
+        | while (close < n && chars[close] != "}" && close < pos + 10): close += 1 end
+        | let code = if (close < n && chars[close] == "}"): _hex_value(chars, pos + 3, close) else: None
+        | if (code != None): {text: implode([code]), next: close + 1}
+          else: {text: e, next: pos + 2}
+      end
+    elif (e == "u" && pos + 6 <= n && _hex_value(chars, pos + 2, pos + 6) != None):
+      {text: implode([_hex_value(chars, pos + 2, pos + 6)]), next: pos + 6}
+    else: {text: e, next: pos + 2}
+end
+
+# ── finding where an embedded expression ends ────────────────────────────────
+
+# Scan a `${...}` expression body starting just past the opening brace.
+# Braces inside strings and comments are data, not expression delimiters.
+def _scan_until_brace(chars, start, n):
+  var depth = 1
+  | var k = start
+  | var quote = ""
+  | var in_comment = false
+  | while (k < n && depth > 0):
+      let c = chars[k]
+      | if (in_comment) do
+          if (c == "\n" || c == "\r" || c == "\r\n"): in_comment = false
+          | k += 1
+        end
+        elif (len(quote) > 0) do
+          if (c == "\\" && k + 1 < n):
+            k += 2
+          else do
+            if (c == quote): quote = ""
+            | k += 1
+          end
+        end
+        elif (c == "\"" || c == "'") do
+          quote = c
+          | k += 1
+        end
+        elif (c == "#") do
+          in_comment = true
+          | k += 1
+        end
+        elif (c == "{") do
+          depth += 1
+          | k += 1
+        end
+        elif (c == "}") do
+          depth -= 1
+          | if (depth > 0): k += 1
+        end
+        else:
+          k += 1
+    end
+  | if (depth == 0): k else: error("Unclosed interpolation expression")
+end
+
+# Deepest `\( )` nesting accepted inside a string.
+let _MAX_INTERP_DEPTH = 64
+|
+
+# Index of the `)` closing a `\(` whose body starts at `start`. Nested
+# parentheses and string literals (with their own `\( )`) are skipped.
+def _scan_paren_close(chars, start, n, depth):
+  if (depth > _MAX_INTERP_DEPTH): error("Interpolation nested too deeply")
+  else do
+    var open = 0
+    | var k = start
+    | var found = false
+    | while (k < n && !found):
+        let c = chars[k]
+        | if (c == "(") do
+            open += 1
+            | k += 1
+          end
+          elif (c == ")") do
+            if (open == 0): found = true
+            else do
+              open -= 1
+              | k += 1
+            end
+          end
+          elif (c == "\""): k = _scan_quoted_close(chars, k + 1, n, depth) + 1
+          else: k += 1
+      end
+    | if (found): k else: error("Unclosed interpolation expression")
+  end
+end
+
+# Index of the closing quote of a string literal whose body starts at `start`.
+def _scan_quoted_close(chars, start, n, depth):
+  var k = start
+  | var found = false
+  | while (k < n && !found):
+      if (chars[k] == "\""): found = true
+      elif (chars[k] == "\\" && k + 1 < n && chars[k + 1] == "("):
+        k = _scan_paren_close(chars, k + 2, n, depth + 1) + 1
+      elif (chars[k] == "\\"): k += 2
+      else: k += 1
+    end
+  | if (found): k else: error("Unclosed interpolation expression")
+end
+
+# ── string literals ──────────────────────────────────────────────────────────
+
+# Find the closing quote of the body that starts at `start`, skipping escapes
+# and embedded expressions. `dollar` enables `${ }` and `$$`, `paren` enables
+# `\( )`. Returns {close: index of the quote or n, plain: the body needs no
+# decoding, embeds: it holds a `\( )` expression}.
+def _scan_body(chars, start, n, delim, dollar, paren):
+  var k = start
+  | var plain = true
+  | var embeds = false
+  | while (k < n && chars[k] != delim):
+      let c = chars[k]
+      | if (c == "\\" && k + 1 < n) do
+          plain = false
+          | if (paren && chars[k + 1] == "(") do
+              embeds = true
+              | k = _scan_paren_close(chars, k + 2, n, 0) + 1
+            end
+            else: k += 2
+        end
+        elif (dollar && c == "$" && k + 1 < n && (chars[k + 1] == "{" || chars[k + 1] == "$")) do
+          plain = false
+          | if (chars[k + 1] == "{"): k = _scan_until_brace(chars, k + 2, n) + 1
+            else: k += 2
+        end
+        else: k += 1
+    end
+  | {close: k, plain: plain, embeds: embeds}
+end
+
+# Decode the body chars[start..close-1] into pieces: strings, and
+# {kind: "expr", val: <source>} for each embedded expression. `foreach` collects
+# them in place, so many escapes do not copy a growing array.
+def _decode_body(chars, start, close, n, dollar, paren):
+  var next = start
+  | foreach (pos, range(start, close - 1)):
+      if (pos < next): continue
+      else do
+        let c = chars[pos]
+        | if (c == "\\" && pos + 1 < n) do
+            if (paren && chars[pos + 1] == "(") do
+              let k = _scan_paren_close(chars, pos + 2, n, 0)
+              | next = k + 1
+              | {kind: "expr", val: _slice(chars, pos + 2, k)}
+            end
+            else do
+              let esc = _decode_escape(chars, pos, n)
+              | next = esc[:next]
+              | esc[:text]
+            end
+          end
+          elif (dollar && c == "$" && pos + 1 < n && chars[pos + 1] == "{") do
+            let k = _scan_until_brace(chars, pos + 2, n)
+            | next = k + 1
+            | {kind: "expr", val: _slice(chars, pos + 2, k)}
+          end
+          elif (dollar && c == "$" && pos + 1 < n && chars[pos + 1] == "$") do
+            next = pos + 2
+            | "$"
+          end
+          else do
+            var j = pos + 1
+            | while (j < close && chars[j] != "\\" && !(dollar && chars[j] == "$")): j += 1 end
+            | next = j
+            | _slice(chars, pos, j)
+          end
+      end
+    end
+end
+
+# Merge the adjacent strings of `_decode_body` into {kind: "text", val}.
+def _segments(pieces):
+  var from = 0
+  | let groups = foreach (i, range(0, len(pieces) - 1)):
+      if (!is_dict(pieces[i])): continue
+      else do
+        let text = _slice(pieces, from, i)
+        | from = i + 1
+        | if (text == ""): [pieces[i]] else: [{kind: "text", val: text}, pieces[i]]
+      end
+    end
+  | let rest = _slice(pieces, from, len(pieces))
+  | flatten(groups) + (if (rest == ""): [] else: [{kind: "text", val: rest}])
+end
+
+# Lex the literal whose opening quote is chars[i], as {tok, next}. `interp` is
+# true for `s"..."`, which always yields an `istr` token; a `"..."` literal
+# yields one only when it holds `\( )`, and a `str` token otherwise.
+def _lex_string(chars, i, n, interp):
+  let delim = chars[i]
+  | let paren = !interp && delim == "\""
+  | let body = _scan_body(chars, i + 1, n, delim, interp, paren)
+  | let close = body[:close]
+  | if (body[:embeds] && close >= n): error("Unterminated string")
+    else do
+      let tok = if (body[:plain]) do
+          let text = _slice(chars, i + 1, close)
+          | if (!interp): {t: "str", v: text}
+            else: {t: "istr", v: if (text == ""): [] else: [{kind: "text", val: text}]}
+        end
+        else do
+          let pieces = _decode_body(chars, i + 1, close, n, interp, paren)
+          | if (interp || body[:embeds]): {t: "istr", v: _segments(pieces)}
+            else: {t: "str", v: join(pieces, "")}
+        end
+      | {tok: tok, next: close + 1}
+    end
+end
+
+# ── bytes literals ───────────────────────────────────────────────────────────
+
+# Lex `b"..."` whose opening quote is chars[i], as {tok, next}. The token holds
+# the bytes as hex digits: `\xNN` is one byte and anything else its UTF-8 bytes.
+def _lex_bytes(chars, i, n):
+  let close = _scan_body(chars, i + 1, n, "\"", false, false)[:close]
+  | if (close >= n): error("Unterminated string")
+    else do
+      var next = i + 1
+      | let parts = foreach (pos, range(i + 1, close)):
+          if (pos < next || pos >= close): continue
+          elif (chars[pos] == "\\" && chars[pos + 1] == "x" && pos + 4 <= close && _hex_value(chars, pos + 2, pos + 4) != None) do
+            next = pos + 4
+            | _slice(chars, pos + 2, pos + 4)
+          end
+          elif (chars[pos] == "\\" && pos + 1 < close) do
+            let esc = _decode_escape(chars, pos, n)
+            | next = esc[:next]
+            | to_hex(to_bytes(esc[:text]))
+          end
+          else: to_hex(to_bytes(chars[pos]))
+        end
+      | {tok: {t: "bytes", v: join(parts, "")}, next: close + 1}
+    end
+end

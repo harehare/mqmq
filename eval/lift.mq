@@ -1,0 +1,274 @@
+# mqmq/eval/lift.mq
+# AST rewrite for break / continue inside an operand.
+
+# ── break / continue inside an operand ───────────────────────────────────────
+#
+# A signal raised in the middle of an expression, as in `[if (c): break else:
+# x, 9]` or `len(if (c): continue else: x)`, must reach the enclosing loop. Only
+# statement positions (pipe stages, branches, `do` / `try` bodies) pass a signal
+# on, so before compiling, a program that contains `break` or `continue` is
+# rewritten: an operand that can signal is evaluated first into a temporary and
+# the operator is applied to the temporary. A `hoist` node performs that
+# evaluation and returns the signal as soon as one is raised.
+
+# True when the AST holds a break or continue anywhere.
+def _has_ctrl(x):
+  if (is_array(x)) do
+      var found = false
+      | var i = 0
+      | let n = len(x)
+      | while (!found && i < n):
+          found = _has_ctrl(x[i])
+          | i += 1
+        end
+      | found
+    end
+  elif (is_dict(x)) do
+      let k = x[:kind]
+      | if (k == "break" || k == "continue"): true
+        else do
+          let vs = values(x)
+          | var found = false
+          | var i = 0
+          | let n = len(vs)
+          | while (!found && i < n):
+              found = _has_ctrl(vs[i])
+              | i += 1
+            end
+          | found
+        end
+    end
+  else: false
+end
+
+# True when evaluating the node can return a break or continue signal.
+def _signals(n):
+  let k = n[:kind]
+  | if (k == "break" || k == "continue" || k == "hoist"): true
+    elif (k == "pipe"): len(filter(n[:stages], fn(c): _signals(c) end)) > 0
+    elif (k == "if") do
+        _signals(n[:then]) || (n[:else_br] != None && _signals(n[:else_br])) ||
+          len(filter(if (n[:elifs] == None): [] else: n[:elifs], fn(e): _signals(e[:body]) end)) > 0
+      end
+    elif (k == "bin"): _is_lazy_op(n[:op]) && _signals(n[:right])
+    elif (k == "bin_chain"):
+      len(filter(n[:stages], fn(st): _is_lazy_op(st[:op]) && _signals(st[:right]) end)) > 0
+    elif (k == "while" || k == "until"): _signals(n[:cond])
+    elif (k == "unless" || k == "do"): _signals(n[:body])
+    elif (k == "spread"): _signals(n[:expr])
+    elif (k == "try"): _signals(n[:body]) || _signals(n[:catch_body])
+    elif (k == "match") do
+        len(filter(n[:arms], fn(a): _signals(a[:body]) || (a[:guard] != None && _signals(a[:guard])) end)) > 0
+      end
+    else: false
+end
+
+# Leaves read no state a sibling could change, so they never need hoisting.
+def _is_leaf_kind(k):
+  k == "num" || k == "str" || k == "bool" || k == "none" || k == "atom" ||
+    k == "ident" || k == "self" || k == "dot" || k == "nodes" || k == "sel"
+end
+
+def _hoist_name(depth, i):
+  "%h" + to_string(depth) + "_" + to_string(i)
+end
+
+# Operands evaluated in order. Everything up to the last one that can signal is
+# evaluated ahead of the operator, in its original order.
+# Returns {items: operands with temporaries in place, binds: [{name, expr}]}.
+def _hoist_items(items, depth):
+  var last = -1
+  | var i = 0
+  | foreach (item, items):
+      if (item != None && _signals(item)): last = i
+      | i += 1
+    end
+  | if (last < 0): {items: items, binds: []}
+    else do
+      var binds = []
+      | var idx = 0
+      | let out = foreach (item, items):
+          let at = idx
+          | idx += 1
+          | if (at > last || item == None || _is_leaf_kind(item[:kind])): item
+            else do
+              let name = _hoist_name(depth, at)
+              | binds += [{name: name, expr: item}]
+              | {kind: "ident", name: name}
+            end
+        end
+      | {items: out, binds: binds}
+    end
+end
+
+def _hoisted(binds, body):
+  if (len(binds) == 0): body else: {kind: "hoist", binds: binds, body: body}
+end
+
+def _is_lazy_op(op):
+  op == "&&" || op == "||" || op == "??"
+end
+
+# Rewrite one node whose children are already rewritten.
+def _lift_node(n, depth):
+  let k = n[:kind]
+  | if (k == "call") do
+      let h = _hoist_items(n[:args], depth)
+      | _hoisted(h[:binds], set(n, "args", h[:items]))
+    end
+    elif (k == "apply") do
+        let h = _hoist_items([n[:callee]] + n[:args], depth)
+        | var at = -1
+        | let args = foreach (a, h[:items]):
+            at += 1
+            | if (at == 0): continue else: a
+          end
+        | _hoisted(h[:binds], set(set(n, "callee", h[:items][0]), "args", args))
+      end
+    elif (k == "arr") do
+        # A `...x` element is evaluated through its operand and spread afterwards.
+        let h = _hoist_items(foreach (a, n[:items]): if (a[:kind] == "spread"): a[:expr] else: a end, depth)
+        | var at = -1
+        | let items = foreach (a, n[:items]):
+            at += 1
+            | if (a[:kind] == "spread"): set(a, "expr", h[:items][at]) else: h[:items][at]
+          end
+        | _hoisted(h[:binds], set(n, "items", items))
+      end
+    elif (k == "dict") do
+        let h = _hoist_items(foreach (p, n[:pairs]): p[:val] end, depth)
+        | var at = -1
+        | let pairs = foreach (p, n[:pairs]):
+            at += 1
+            | set(p, "val", h[:items][at])
+          end
+        | _hoisted(h[:binds], set(n, "pairs", pairs))
+      end
+    elif (k == "bin") do
+        if (_is_lazy_op(n[:op])) do
+            let h = _hoist_items([n[:left]], depth)
+            | _hoisted(h[:binds], set(n, "left", h[:items][0]))
+          end
+        else do
+            let h = _hoist_items([n[:left], n[:right]], depth)
+            | _hoisted(h[:binds], set(set(n, "left", h[:items][0]), "right", h[:items][1]))
+          end
+      end
+    elif (k == "bin_chain") do
+        # Operands up to the first short-circuit operator, whose right side is lazy.
+        let total = len(n[:stages])
+        | var eager = total
+        | var j = 0
+        | foreach (st, n[:stages]):
+            if (eager == total && _is_lazy_op(st[:op])): eager = j
+            | j += 1
+          end
+        | var seen = 0
+        | let rights = foreach (st, n[:stages]):
+            seen += 1
+            | if (seen > eager): continue else: st[:right]
+          end
+        | let h = _hoist_items([n[:first]] + rights, depth)
+        | var at = 0
+        | let stages = foreach (st, n[:stages]):
+            at += 1
+            | if (at <= eager): set(st, "right", h[:items][at]) else: st
+          end
+        | _hoisted(h[:binds], set(set(n, "first", h[:items][0]), "stages", stages))
+      end
+    elif (k == "un") do
+        let h = _hoist_items([n[:expr]], depth)
+        | _hoisted(h[:binds], set(n, "expr", h[:items][0]))
+      end
+    elif (k == "idx") do
+        let h = _hoist_items([n[:base], n[:index]], depth)
+        | _hoisted(h[:binds], set(set(n, "base", h[:items][0]), "index", h[:items][1]))
+      end
+    elif (k == "dkey") do
+        let h = _hoist_items([n[:base]], depth)
+        | _hoisted(h[:binds], set(n, "base", h[:items][0]))
+      end
+    elif (k == "slice") do
+        let h = _hoist_items([n[:base], n[:from], n[:to]], depth)
+        | _hoisted(h[:binds], set(set(set(n, "base", h[:items][0]), "from", h[:items][1]), "to", h[:items][2]))
+      end
+    elif (k == "interp") do
+        let exprs = foreach (sg, n[:segs]):
+            if (sg[:kind] == "expr"): sg[:node] else: None
+          end
+        | let h = _hoist_items(exprs, depth)
+        | var at = -1
+        | let segs = foreach (sg, n[:segs]):
+            at += 1
+            | if (sg[:kind] == "expr"): set(sg, "node", h[:items][at]) else: sg
+          end
+        | _hoisted(h[:binds], set(n, "segs", segs))
+      end
+    elif (k == "let" || k == "var" || k == "assign" || k == "assign_path" || k == "let_destructure" || k == "var_destructure" || k == "break") do
+        if (n[:val] == None): n
+        else do
+            let h = _hoist_items([n[:val]], depth)
+            | _hoisted(h[:binds], set(n, "val", h[:items][0]))
+          end
+      end
+    elif (k == "unless") do
+        let h = _hoist_items([n[:cond]], depth)
+        | _hoisted(h[:binds], set(n, "cond", h[:items][0]))
+      end
+    elif (k == "if") do
+        let elifs = if (n[:elifs] == None): [] else: n[:elifs]
+        | var split = -1
+        | var j = 0
+        | foreach (e, elifs):
+            if (split < 0 && _signals(e[:cond])): split = j
+            | j += 1
+          end
+        | if (split < 0) do
+              let h = _hoist_items([n[:cond]], depth)
+              | _hoisted(h[:binds], set(n, "cond", h[:items][0]))
+            end
+          else do
+              # `elif` conditions run only when the earlier ones fail, so the
+              # rest of the chain moves into the `else` of a nested `if`.
+              var at = -1
+              | let before = foreach (e, elifs):
+                  at += 1
+                  | if (at >= split): continue else: e
+                end
+              | at = -1
+              | let after = foreach (e, elifs):
+                  at += 1
+                  | if (at <= split): continue else: e
+                end
+              | let inner = _lift_node({kind: "if", cond: elifs[split][:cond], then: elifs[split][:body],
+                  elifs: after, else_br: n[:else_br]}, depth + 1)
+              | _lift_node({kind: "if", cond: n[:cond], then: n[:then], elifs: before, else_br: inner}, depth)
+            end
+      end
+    elif (k == "foreach") do
+        let h = _hoist_items([n[:iter]], depth)
+        | _hoisted(h[:binds], set(n, "iter", h[:items][0]))
+      end
+    elif (k == "match") do
+        let h = _hoist_items([n[:val]], depth)
+        | _hoisted(h[:binds], set(n, "val", h[:items][0]))
+      end
+    else: n
+end
+
+# Rewrite every node of the tree, children first. `depth` keeps temporaries of
+# nested rewrites apart.
+def _lift_tree(x, depth):
+  if (is_array(x)): map(x, fn(item): _lift_tree(item, depth + 1) end)
+  elif (is_dict(x)) do
+      let rebuilt = dict(map(entries(x), fn(e): [e[0], _lift_tree(e[1], depth + 1)] end))
+      | if (x[:kind] == None): rebuilt else: _lift_node(rebuilt, depth)
+    end
+  else: x
+end
+
+# The AST of a loop body to compile: unchanged unless it holds a break or
+# continue. Lifting is idempotent, so an inner loop of a lifted body is a no-op.
+def _prepare(ast):
+  if (_has_ctrl(ast)): _lift_tree(ast, 0) else: ast
+end

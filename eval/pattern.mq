@@ -1,0 +1,159 @@
+# mqmq/eval/pattern.mq
+# Binding `let` / `var` destructuring patterns and matching `match` arms.
+# The pattern nodes are described in parser/pattern.mq.
+
+# Bind an array or dict destructuring pattern (see parser.mq's "arraypat" /
+# "dictpat" nodes) against a value, returning the updated env. Batch large
+# patterns; constructing the binding list costs more than set() for small ones.
+def _bind_pattern(pat, val, env):
+  if (pat[:kind] == "arraypat") do
+      let names = pat[:names]
+      | let value_len = len(val)
+      | if (len(names) >= 32) do
+            let bindings = map(range(0, len(names) - 1), fn(i):
+              [names[i], if (i < value_len): val[i] else: None]
+            end)
+            | let with_rest = if (pat[:rest] == None): bindings
+              else: bindings + [[pat[:rest], if (len(names) < value_len): val[len(names):value_len] else: []]]
+            | dict(entries(env) + with_rest)
+          end
+        else do
+            var e = env
+            | var i = 0
+            | while (i < len(names)):
+                e = set(e, names[i], if (i < value_len): val[i] else: None)
+                | i += 1
+              end
+            | if (pat[:rest] != None):
+                e = set(e, pat[:rest], if (len(names) < value_len): val[len(names):value_len] else: [])
+            | e
+          end
+    end
+  else do
+      let names = pat[:names]
+      | if (len(names) >= 32) do
+            let bindings = map(names, fn(name): [name, val[name]] end)
+            | dict(entries(env) + bindings)
+          end
+        else do
+            var e = env
+            | var i = 0
+            | while (i < len(names)):
+                e = set(e, names[i], val[names[i]])
+                | i += 1
+              end
+            | e
+          end
+    end
+end
+
+def _has_all(d, names):
+  var ok = true
+  | var i = 0
+  | while (ok && i < len(names)):
+      if (!has(d, names[i])): ok = false
+      | i += 1
+    end
+  | ok
+end
+
+# Bind a `let` / `var` destructuring pattern. A pattern that only binds names
+# leaves the names it has no value for as None; one with nested patterns or
+# literals must fit the value, as in mq.
+def _destructure(pat, val, env):
+  let k = pat[:kind]
+  | if (k == "arraypat" || k == "dictpat"): _bind_pattern(pat, val, env)
+    else do
+      let r = _match_pattern(pat, val, env)
+      | if (r[:matched]): r[:env] else: error("Destructuring pattern did not match value")
+    end
+end
+
+# ── match / pattern matching ────────────────────────────────────────────────
+
+def _match_type(name, val):
+  if (name == "string"): is_string(val)
+  elif (name == "number"): is_number(val)
+  elif (name == "array"): is_array(val)
+  elif (name == "dict"): is_dict(val)
+  elif (name == "bool"): is_bool(val)
+  elif (name == "none"): val == None
+  else: false
+end
+
+# Try to match `val` against a single pattern node, returning
+# {matched: bool, env: <env with any bindings applied>}.
+def _match_pattern(pat, val, env):
+  let k = pat[:kind]
+  | if (k == "wildpat"):
+      {matched: true, env: env}
+    elif (k == "bindpat"):
+      {matched: true, env: set(env, pat[:name], val)}
+    elif (k == "typepat"):
+      {matched: _match_type(pat[:name], val), env: env}
+    elif (k == "litpat"):
+      {matched: val == pat[:val][:val], env: env}
+    elif (k == "orpat") do
+        let lr = _match_pattern(pat[:left], val, env)
+        | if (lr[:matched]): lr else: _match_pattern(pat[:right], val, env)
+      end
+    elif (k == "parraypat") do
+        let items = pat[:items]
+        | if (!is_array(val)): {matched: false, env: env}
+          elif (pat[:rest] == None && len(items) != len(val)): {matched: false, env: env}
+          elif (len(val) < len(items)): {matched: false, env: env}
+          else do
+            var e = env
+            | var ok = true
+            | var i = 0
+            | while (ok && i < len(items)):
+                let r = _match_pattern(items[i], val[i], e)
+                | if (r[:matched]): e = r[:env] else: ok = false
+                | i += 1
+              end
+            | if (!ok): {matched: false, env: env}
+              elif (pat[:rest] != None): {matched: true, env: set(e, pat[:rest], val[len(items):len(val)])}
+              else: {matched: true, env: e}
+          end
+      end
+    elif (k == "pdictpat") do
+        let entries = pat[:entries]
+        | if (!is_dict(val)): {matched: false, env: env}
+          else do
+            var e = env
+            | var ok = true
+            | var i = 0
+            | while (ok && i < len(entries)):
+                let en = entries[i]
+                | if (!has(val, en[:key])): ok = false
+                  else do
+                    let r = _match_pattern(en[:pat], val[en[:key]], e)
+                    | if (r[:matched]): e = r[:env] else: ok = false
+                  end
+                | i += 1
+              end
+            | if (ok): {matched: true, env: e} else: {matched: false, env: env}
+          end
+      end
+    elif (k == "arraypat") do
+        if (!is_array(val)) do
+            {matched: false, env: env}
+          end
+        elif (pat[:rest] == None && len(pat[:names]) != len(val)) do
+            {matched: false, env: env}
+          end
+        elif (pat[:rest] != None && len(val) < len(pat[:names])) do
+            {matched: false, env: env}
+          end
+        else do
+            {matched: true, env: _bind_pattern(pat, val, env)}
+          end
+      end
+    elif (k == "dictpat") do
+        if (!is_dict(val)): {matched: false, env: env}
+        elif (!_has_all(val, pat[:names])): {matched: false, env: env}
+        else: {matched: true, env: _bind_pattern(pat, val, env)}
+      end
+    else:
+      {matched: false, env: env}
+end

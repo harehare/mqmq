@@ -1,0 +1,89 @@
+# mqmq/eval/ops.mq
+# Operators: binary operators, `@` conversion and compound assignment.
+
+let _ITEM_LITERAL_BIN_OPS = {
+  "+": true, "-": true, "*": true, "/": true, "%": true,
+  "==": true, "!=": true, "<": true, "<=": true, ">": true, ">=": true,
+}
+|
+
+# True for a body of the form `item OP <number>` with an eager operator, which
+# reads only its parameter and so needs no environment binding per item.
+def _is_item_literal_bin(body, name):
+  body[:kind] == "bin" && body[:left][:kind] == "ident" &&
+  body[:left][:name] == name && body[:right][:kind] == "num" &&
+    _ITEM_LITERAL_BIN_OPS[body[:op]]
+end
+
+# ── conversion operator (@) ─────────────────────────────────────────────────
+
+# real mq's atoms (`:h1`, `:base64`, ...) are a distinct Symbol runtime type
+# that the host `@` operator switches on; mqmq's own atom nodes evaluate to
+# plain strings instead, so `@` can't just delegate to the host operator for
+# symbol-style targets. Reimplemented from scratch using mq's own string /
+# hashing / encoding builtins so both `x @ :h1` and `x @ "#"` style targets
+# (mqmq atoms and real mq's plain-string targets alike) work the same way.
+def _is_url_or_path(s):
+  !is_empty(regex_match(s, "^(https?://|\\./|\\.\\./|/)"))
+end
+
+def _eval_convert(input, target):
+  let s = to_string(input)
+  | if (target == "h1" || target == "#"): "# " + s
+    elif (target == "h2" || target == "##"): "## " + s
+    elif (target == "h3" || target == "###"): "### " + s
+    elif (target == "h4" || target == "####"): "#### " + s
+    elif (target == "h5" || target == "#####"): "##### " + s
+    elif (target == "h6" || target == "######"): "###### " + s
+    elif (target == ">"): "> " + s
+    elif (target == "-"): "- " + s
+    elif (target == "~~"): "~~" + s + "~~"
+    elif (target == "**"): "**" + s + "**"
+    elif (target == "--"): "---"
+    elif (target == "base64"): base64(s)
+    elif (target == "md5"): md5(s)
+    elif (target == "sha256"): sha256(s)
+    elif (target == "uri"): url_encode(s)
+    elif (target == "urid"): url_decode(s)
+    elif (target == "html"): to_html(input)
+    elif (target == "text"): to_text(input)
+    elif (_is_url_or_path(target)): "[" + s + "](" + target + ")"
+    else: error("Invalid convert: " + to_string(target))
+end
+
+# ── binary operator evaluation ────────────────────────────────────────────────
+
+def _eval_bin(op, left_val, right_val):
+  if (op == "+"): left_val + right_val
+  elif (op == "-"): left_val - right_val
+  elif (op == "*"): left_val * right_val
+  elif (op == "/"): left_val / right_val
+  elif (op == "%"): left_val % right_val
+  elif (op == "=="): left_val == right_val
+  elif (op == "!="): left_val != right_val
+  elif (op == "<"): left_val < right_val
+  elif (op == "<="): left_val <= right_val
+  elif (op == ">"): left_val > right_val
+  elif (op == ">="): left_val >= right_val
+  elif (op == "&&"): left_val && right_val
+  elif (op == "||"): left_val || right_val
+  elif (op == "??"): if (left_val == None): right_val else: left_val
+  elif (op == "<<"): left_val << right_val
+  elif (op == ">>"): left_val >> right_val
+  elif (op == "=~"): is_regex_match(left_val, right_val)
+  elif (op == "!~"): is_not_regex_match(left_val, right_val)
+  elif (op == ".."): left_val..right_val
+  elif (op == "@"): _eval_convert(left_val, right_val)
+  else: error("Unknown binary operator: " + op)
+end
+
+def _assign_value(op, cur_val, v):
+  if (op == "="): v
+  elif (op == "+="): cur_val + v
+  elif (op == "-="): cur_val - v
+  elif (op == "*="): cur_val * v
+  elif (op == "/="): cur_val / v
+  elif (op == "%="): cur_val % v
+  elif (op == "//="): floor(cur_val / v)
+  else: v
+end

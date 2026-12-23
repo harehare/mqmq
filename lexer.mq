@@ -1,12 +1,16 @@
 # mqmq/lexer.mq
 # Tokenizer for the mq language, written in mq.
 #
+# String literals are scanned by lexer/string.mq.
+#
 # Token shape: {t: <type>, v: <value>}
 # Types:
 #   kw    - keyword (def, fn, let, var, if, elif, else, end, do, while, foreach, ...)
 #   ident - identifier
 #   str   - string literal
+#   istr  - interpolated string, as [{kind: "text" | "expr", val}]
 #   num   - number literal (as string, converted in parser)
+#   bytes - `b"..."` literal, as the hex digits of its bytes
 #   bool  - boolean literal value as string ("true"/"false")
 #   none  - None literal
 #   atom  - atom like :foo
@@ -14,13 +18,16 @@
 #   dot   - bare dot "."
 #   op    - operator/punctuation
 
+import "lexer/string" as string
+|
+
 # Keyword lookup table, built once at module load (not per call) and checked
 # with an O(1) dict lookup instead of a linear `contains` scan over an array
 # rebuilt on every call.
 let _KWS = {
   "def": true, "fn": true, "let": true, "var": true, "if": true, "elif": true,
   "else": true, "end": true, "do": true, "while": true, "until": true,
-  "unless": true, "foreach": true, "in": true, "import": true, "include": true,
+  "unless": true, "foreach": true, "import": true, "include": true,
   "module": true, "match": true, "break": true, "continue": true, "loop": true,
   "try": true, "catch": true, "self": true, "nodes": true,
 }
@@ -34,10 +41,13 @@ let _KWS = {
 # word, number, the two string forms, then every multi-character operator.
 # The final alternative takes any other single character except whitespace,
 # so the matches cover everything but the whitespace between tokens.
-| let _TOKEN_RE = "(?s)#[^\\n\\r]*|\\.[A-Za-z_][A-Za-z0-9_]*|:[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*|[0-9]+(?:\\.[0-9]+)?|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|//=|\\|\\||\\|=|&&|==|=~|!=|!~|<=|<<|>=|>>|\\+=|-=|->|\\*=|/=|%=|\\?\\?|\\.\\.|::|[^ \\t\\n\\r]"
-# An `s"` that starts a word begins an interpolated string, which needs the
-# character scanner to find its `${...}` segments.
-| let _INTERP_RE = "(?:^|[^A-Za-z0-9_])s\""
+| let _TOKEN_RE = "(?s)#[^\\n\\r]*|\\.[A-Za-z_][A-Za-z0-9_]*|:[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*|[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'|//=|\\|\\||\\|=|&&|==|=~|!=|!~|<=|<<|>=|>>|\\+=|-=|->|\\*=|/=|%=|\\?\\?|\\.\\.\\.|\\.\\.|::|[^ \\t\\n\\r]"
+# An `s"` or `b"` that starts a word begins an interpolated or bytes literal,
+# which needs the character scanner.
+| let _PREFIXED_STRING_RE = "(?:^|[^A-Za-z0-9_])[sb]\""
+# A `\(` (backslash, open paren) in a plain string embeds an expression, and
+# its closing paren needs the same character scanner.
+| let _BACKSLASH_PAREN_RE = "\\\\\\("
 |
 
 # Direct range comparisons instead of `regex_match`: identifier/digit
@@ -62,16 +72,6 @@ end
 
 def _tok(t, v):
   {t: t, v: v}
-end
-
-# Join a `[from, to)` slice of a char array back into a string. Indexing and
-# slicing a *string* by character position costs mq's host runtime O(position)
-# (it has to walk grapheme boundaries from the start each time), which makes a
-# naive character-at-a-time scan over the raw query string quadratic in its
-# length. `lex()` instead grapheme-splits the query into an array once up
-# front (array indexing is O(1)) and reassembles substrings with this helper.
-def _slice(chars, from, to):
-  join(chars[from:to], "")
 end
 
 # Scan while characters satisfy pred_fn; return end index.
@@ -100,240 +100,21 @@ def _scan_comment(chars, start, n):
   | j
 end
 
-# Scan a `${...}` expression body starting just past the opening brace.
-# Braces inside strings and comments are data, not expression delimiters.
-def _scan_until_brace(chars, start, n):
-  var depth = 1
-  | var k = start
-  | var quote = ""
-  | var in_comment = false
-  | while (k < n && depth > 0):
-      let c = chars[k]
-      | if (in_comment) do
-          if (c == "\n" || c == "\r" || c == "\r\n"): in_comment = false
-          | k += 1
-        end
-        elif (len(quote) > 0) do
-          if (c == "\\" && k + 1 < n):
-            k += 2
-          else do
-            if (c == quote): quote = ""
-            | k += 1
-          end
-        end
-        elif (c == "\"" || c == "'") do
-          quote = c
-          | k += 1
-        end
-        elif (c == "#") do
-          in_comment = true
-          | k += 1
-        end
-        elif (c == "{") do
-          depth += 1
-          | k += 1
-        end
-        elif (c == "}") do
-          depth -= 1
-          | if (depth > 0): k += 1
-        end
-        else:
-          k += 1
-    end
-  | if (depth == 0): k else: error("Unclosed interpolation expression")
+# The end of the number that stops at `j`, including an exponent such as `e-3`.
+def _scan_exponent(chars, j, n):
+  if (j + 1 < n && (chars[j] == "e" || chars[j] == "E")) do
+    let k = if (chars[j + 1] == "+" || chars[j + 1] == "-"): j + 2 else: j + 1
+    | if (k < n && _is_digit(chars[k])): _scan_while(chars, k, n, _is_digit) else: j
+  end
+  else: j
 end
 
-# Lex an interpolated string s"...${expr}..." starting at the opening quote
-# (index i). Returns {segs: [{kind:"text",val} | {kind:"expr",val}], j: <end>}.
-# ── escape sequences ──────────────────────────────────────────────────────────
-
-let _HEX_DIGITS = {
-  "0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9,
-  "a": 10, "b": 11, "c": 12, "d": 13, "e": 14, "f": 15,
-  "A": 10, "B": 11, "C": 12, "D": 13, "E": 14, "F": 15,
-}
-|
-
-# Value of the hex digits chars[from..to-1], or None when one is not a digit.
-def _hex_value(chars, from, to):
-  var acc = 0
-  | var ok = to > from
-  | var i = from
-  | while (ok && i < to):
-      let d = _HEX_DIGITS[chars[i]]
-      | if (d == None): ok = false
-        else: acc = acc * 16 + d
-      | i += 1
-    end
-  | if (ok): acc else: None
-end
-
-# Decode the escape whose backslash is at chars[pos] (a character follows it)
-# as {text, next}: `\n`, `\t`, `\r`, `\xNN`, `\uNNNN` and `\u{N...}` name a
-# character, and any other escaped character stands for itself.
-def _decode_escape(chars, pos, n):
-  let e = chars[pos + 1]
-  | if (e == "n"): {text: "\n", next: pos + 2}
-    elif (e == "t"): {text: "\t", next: pos + 2}
-    elif (e == "r"): {text: "\r", next: pos + 2}
-    elif (e == "x" && pos + 4 <= n && _hex_value(chars, pos + 2, pos + 4) != None):
-      {text: implode([_hex_value(chars, pos + 2, pos + 4)]), next: pos + 4}
-    elif (e == "u" && pos + 2 < n && chars[pos + 2] == "{") do
-        var close = pos + 3
-        | while (close < n && chars[close] != "}" && close < pos + 10): close += 1 end
-        | let code = if (close < n && chars[close] == "}"): _hex_value(chars, pos + 3, close) else: None
-        | if (code != None): {text: implode([code]), next: close + 1}
-          else: {text: e, next: pos + 2}
-      end
-    elif (e == "u" && pos + 6 <= n && _hex_value(chars, pos + 2, pos + 6) != None):
-      {text: implode([_hex_value(chars, pos + 2, pos + 6)]), next: pos + 6}
-    else: {text: e, next: pos + 2}
-end
-
-# Common case: an interpolated string with no escapes or expressions needs
-# only one slice, rather than a character-by-character string build.
-def _lex_interp_string(chars, i, n):
-  var j = i + 1
-  | while (j < n && chars[j] != "\"" && chars[j] != "\\" &&
-           !(chars[j] == "$" && j + 1 < n && chars[j + 1] == "{")):
-      j += 1
-    end
-  | if (j >= n || chars[j] == "\""):
-      {segs: if (j == i + 1): [] else: [{kind: "text", val: _slice(chars, i + 1, j)}], j: j + 1}
-    else:
-      _lex_interp_string_chunks(chars, i, n, j)
-end
-
-# Join the tail of a text segment collected as two-item links. The short
-# prefix stays in `parts` so small strings take the direct array path.
-def _join_interp_tail(parts, tail, tail_len):
-  var cur = tail
-  | let reversed = foreach (i, range(0, tail_len - 1)):
-      let part = cur[0]
-      | cur = cur[1]
-      | part
-    end
-  | join(parts + reverse(reversed), "")
-end
-
-# Flatten segments collected after the first 16 without copying the growing
-# `segs` array for every additional `${...}` expression.
-def _finish_interp_segments(segs, tail, tail_len):
-  var cur = tail
-  | let reversed = foreach (i, range(0, tail_len - 1)):
-      let segment = cur[0]
-      | cur = cur[1]
-      | segment
-    end
-  | segs + reverse(reversed)
-end
-
-# Accumulate text between escapes and interpolations as slices, then join each
-# text segment once. After enough pieces, use linked storage so appending an
-# escape no longer copies the growing array. The initial scan has already
-# found `first_special`.
-def _lex_interp_string_chunks(chars, i, n, first_special):
-  var j = first_special
-  | var start = i + 1
-  | var segs = []
-  | var seg_tail = None
-  | var seg_tail_len = 0
-  | var parts = []
-  | var tail = None
-  | var tail_len = 0
-  | var linked = false
-  | while (j < n && chars[j] != "\""):
-      if (chars[j] == "\\" && j + 1 < n) do
-        if (start < j) do
-          let span = _slice(chars, start, j)
-          | if (linked) do
-              tail = [span, tail]
-              | tail_len += 1
-            end
-            else: parts += [span]
-        end
-        | let esc = _decode_escape(chars, j, n)
-        | let decoded = esc[:text]
-        | if (linked) do
-            tail = [decoded, tail]
-            | tail_len += 1
-          end
-          else do
-            parts += [decoded]
-            | if (len(parts) >= 64): linked = true
-          end
-        | j = esc[:next]
-        | start = j
-      end
-      elif (chars[j] == "$" && j + 1 < n && chars[j + 1] == "{") do
-        if (start < j) do
-          let span = _slice(chars, start, j)
-          | if (linked) do
-              tail = [span, tail]
-              | tail_len += 1
-            end
-            else: parts += [span]
-        end
-        | if (len(parts) > 0 || tail_len > 0) do
-            let segment = {kind: "text", val: if (tail_len == 0): join(parts, "")
-                                               else: _join_interp_tail(parts, tail, tail_len)}
-            | if (len(segs) >= 16) do
-                seg_tail = [segment, seg_tail]
-                | seg_tail_len += 1
-              end
-              else: segs += [segment]
-            | parts = []
-            | tail = None
-            | tail_len = 0
-            | linked = false
-          end
-        | let k = _scan_until_brace(chars, j + 2, n)
-        | let segment = {kind: "expr", val: _slice(chars, j + 2, k)}
-        | if (len(segs) >= 16) do
-            seg_tail = [segment, seg_tail]
-            | seg_tail_len += 1
-          end
-          else: segs += [segment]
-        | j = k + 1
-        | start = j
-      end
-      else: j += 1
-    end
-  | if (start < j) do
-      let span = _slice(chars, start, j)
-      | if (linked) do
-          tail = [span, tail]
-          | tail_len += 1
-        end
-        else: parts += [span]
-    end
-  | if (len(parts) > 0 || tail_len > 0) do
-      let segment = {kind: "text", val: if (tail_len == 0): join(parts, "")
-                                         else: _join_interp_tail(parts, tail, tail_len)}
-      | if (len(segs) >= 16) do
-          seg_tail = [segment, seg_tail]
-          | seg_tail_len += 1
-        end
-        else: segs += [segment]
-    end
-  | {segs: if (seg_tail_len == 0): segs
-           else: _finish_interp_segments(segs, seg_tail, seg_tail_len), j: j + 1}
-end
-
-# Find the index of the unescaped closing delimiter for a string literal
-# whose body scan hit a backslash at `pos` (so `chars[pos]` is always "\\").
-# Skips escape pairs the same way the foreach body below consumes them, so
-# it lands on the same position that scan would reach on its own -- without
-# allocating `range(pos, n - 1)` (the rest of the whole query) for every
-# escaped string literal, which would make lexing a query with several of
-# them quadratic in query length.
-def _find_string_close(chars, pos, n, delim):
-  var k = pos
-  | while (k < n && chars[k] != delim):
-      if (chars[k] == "\\" && k + 1 < n): k += 2
-      else: k += 1
-    end
-  | k
+# Classify an identifier-shaped word.
+def _word_tok(word):
+  if (word == "true" || word == "false"): {t: "bool", v: word}
+  elif (word == "None"): {t: "none", v: ""}
+  elif (_KWS[word] != None): {t: "kw", v: word}
+  else: {t: "ident", v: word}
 end
 
 # Scan one token, returning the token and the next unread character index.
@@ -347,8 +128,10 @@ def _lex_one(chars, i, n):
     elif (c == ".") do
       if (i + 1 < n && _is_alpha(chars[i + 1])) do
         let j = _scan_while(chars, i + 1, n, _is_alnum)
-        | {tok: _tok("sel", _slice(chars, i + 1, j)), next: j}
+        | {tok: _tok("sel", string::_slice(chars, i + 1, j)), next: j}
       end
+      elif (i + 2 < n && chars[i + 1] == "." && chars[i + 2] == "."):
+        {tok: _tok("op", "..."), next: i + 3}
       elif (i + 1 < n && chars[i + 1] == "."):
         {tok: _tok("op", ".."), next: i + 2}
       else:
@@ -359,60 +142,28 @@ def _lex_one(chars, i, n):
         {tok: _tok("op", "::"), next: i + 2}
       elif (i + 1 < n && _is_alpha(chars[i + 1])) do
         let j = _scan_while(chars, i + 1, n, _is_alnum)
-        | {tok: _tok("atom", _slice(chars, i + 1, j)), next: j}
+        | {tok: _tok("atom", string::_slice(chars, i + 1, j)), next: j}
       end
       else:
         {tok: _tok("op", ":"), next: i + 1}
     end
-    elif (c == "s" && i + 1 < n && chars[i + 1] == "\"") do
-      let r = _lex_interp_string(chars, i + 1, n)
-      | {tok: _tok("istr", r[:segs]), next: r[:j]}
-    end
+    elif (c == "s" && i + 1 < n && chars[i + 1] == "\""):
+      string::_lex_string(chars, i + 1, n, true)
+    elif (c == "b" && i + 1 < n && chars[i + 1] == "\""):
+      string::_lex_bytes(chars, i + 1, n)
     elif (_is_alpha(c)) do
       let j = _scan_while(chars, i, n, _is_alnum)
-      | let word = _slice(chars, i, j)
-      | let tok = if (word == "true" || word == "false"):
-                    _tok("bool", word)
-                  elif (word == "None"):
-                    _tok("none", "")
-                  elif (_KWS[word] != None):
-                    _tok("kw", word)
-                  else:
-                    _tok("ident", word)
-      | {tok: tok, next: j}
+      | {tok: _word_tok(string::_slice(chars, i, j)), next: j}
     end
     elif (_is_digit(c)) do
       var j = _scan_while(chars, i, n, _is_digit)
       | if (j < n && chars[j] == "." && j + 1 < n && _is_digit(chars[j + 1])):
           j = _scan_while(chars, j + 1, n, _is_digit)
-      | {tok: _tok("num", _slice(chars, i, j)), next: j}
+      | j = _scan_exponent(chars, j, n)
+      | {tok: _tok("num", string::_slice(chars, i, j)), next: j}
     end
-    elif (c == "\"" || c == "'") do
-      let delim = c
-      | var j = i + 1
-      | while (j < n && chars[j] != delim && chars[j] != "\\"):
-          j += 1
-        end
-      | if (j >= n || chars[j] == delim):
-          {tok: _tok("str", _slice(chars, i + 1, j)), next: j + 1}
-        else do
-          let prefix = _slice(chars, i + 1, j)
-          | let suffix = foreach (pos, range(j, _find_string_close(chars, j, n, delim))):
-              if (pos < j): continue
-              elif (chars[pos] == delim): break
-              elif (chars[pos] == "\\" && pos + 1 < n) do
-                let esc = _decode_escape(chars, pos, n)
-                | j = esc[:next]
-                | esc[:text]
-              end
-              else do
-                j = pos + 1
-                | chars[pos]
-              end
-            end
-          | {tok: _tok("str", prefix + join(suffix, "")), next: j + 1}
-        end
-    end
+    elif (c == "\"" || c == "'"):
+      string::_lex_string(chars, i, n, false)
     else do
       let two = if (i + 1 < n): c + chars[i + 1] else: c
       | let op = if (two == "//" && i + 2 < n && chars[i + 2] == "="):
@@ -431,11 +182,12 @@ end
 # per character. The host regex engine can split the query into lexemes in one
 # native call instead, leaving only one classification step per lexeme.
 # Queries the lexeme split can't represent exactly fall back to the
-# character scanner: interpolated strings, unterminated strings, non-ASCII
+# character scanner: interpolated strings, bytes literals, unterminated strings, non-ASCII
 # characters outside strings, and multi-code-point graphemes (regex matches
 # are made of code points, while the character scanner works on graphemes).
 def lex(query):
-  let fast = if (is_regex_match(query, _INTERP_RE) || !_single_code_point_graphemes(query)): None
+  let fast = if (is_regex_match(query, _PREFIXED_STRING_RE) || is_regex_match(query, _BACKSLASH_PAREN_RE) ||
+                 !_single_code_point_graphemes(query)): None
              else: _lex_lexemes(query)
   | if (fast == None): _lex_chars(query) else: fast
 end
@@ -456,10 +208,7 @@ def _lex_lexemes(query):
       # Character tests are inlined; this runs once per token.
       let c = lx[0]
       | if ((c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_"):
-          if (lx == "true" || lx == "false"): {t: "bool", v: lx}
-          elif (lx == "None"): {t: "none", v: ""}
-          elif (_KWS[lx] != None): {t: "kw", v: lx}
-          else: {t: "ident", v: lx}
+          _word_tok(lx)
         elif (c >= "0" && c <= "9"): {t: "num", v: lx}
         elif (len(lx) == 1) do
           if (c == "."): {t: "dot", v: "."}
@@ -474,7 +223,7 @@ def _lex_lexemes(query):
           let body = lx[1:len(lx) - 1]
           | {t: "str", v: if (contains(body, "\\")): _unescape(body) else: body}
         end
-        elif (c == "." && lx != ".."): {t: "sel", v: lx[1:len(lx)]}
+        elif (c == "." && lx != ".." && lx != "..."): {t: "sel", v: lx[1:len(lx)]}
         elif (c == ":" && lx != "::"): {t: "atom", v: lx[1:len(lx)]}
         else: {t: "op", v: lx}
     end
@@ -489,7 +238,7 @@ def _unescape(s):
   | join(foreach (pos, range(0, n - 1)):
       if (pos < next): continue
       elif (chars[pos] == "\\" && pos + 1 < n) do
-        let esc = _decode_escape(chars, pos, n)
+        let esc = string::_decode_escape(chars, pos, n)
         | next = esc[:next]
         | esc[:text]
       end

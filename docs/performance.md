@@ -17,7 +17,8 @@ Code written in `mq` itself is shaped by these (per call, on the development mac
 - `s[i]` walks graphemes from the start, so split once with `graphemes(s)` and index that.
 - A `+=` loop copies the array on every append; `foreach` collects in place.
 - `set()` is O(dict size), so many sequential `set()`s are O(n²). Build dicts once, with `dict(entries)`.
-- Build lookup tables at module load, not per call.
+- Build lookup tables at module load, not per call. A module-level `let` cannot hold a function written in `mq` (only native ones) in a `.mqc` file.
+- Module load cost depends on import order: `mqmq.mq` imports `eval` first, which saves about 130 M instructions (of 370 M) over importing `lexer` first. Measure with `/usr/bin/time -l` after moving imports or splitting modules.
 
 ## Benchmarks
 

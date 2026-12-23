@@ -215,7 +215,8 @@ def test_default_parameter_reads_batched_bindings_in_large_closure():
   let captured = dict(map(range(0, 127), fn(i): ["k" + to_string(i), i] end))
   | let params = map(range(0, 63), fn(i): {name: "p" + to_string(i), default: None} end) +
       [{name: "last", default: {kind: "bin", op: "+", left: {kind: "ident", name: "p0"}, right: {kind: "ident", name: "p63"}}}]
-  | let fn_val = {kind: "fn", name: "sum", params: params, body: {kind: "ident", name: "last"}, env: captured}
+  | let def_ast = {kind: "def", name: "sum", params: params, body: {kind: "ident", name: "last"}}
+  | let fn_val = eval::mq_eval(def_ast, None, captured)[:env][:sum]
   | let args = map(range(0, 63), fn(i): {kind: "num", val: i} end)
   | let call = {kind: "call", name: "sum", args: args}
   | assert_eq(eval::mq_eval(call, None, {sum: fn_val})[:val], 63)
@@ -275,6 +276,14 @@ end
 #   ["s\"x${\"}\"}y\"", "", "x}y"],
 #   ["s\"${to_bytes(\"hi\")}\"", "", "6869"],
 #   ["s\"${from_hex(\"ff\")}\"", "", "ff"],
+#   ["let v = \"Hello\" | \"\\(v) World!\"", "", "Hello World!"],
+#   ["\"v=\\(1 | add(2)) w=\\(\"ab\" | upcase())\"", "", "v=3 w=AB"],
+#   ["\"a\\(\"b\\(1 + 1)c\")d\"", "", "ab2cd"],
+#   ["\"\\(\")\")\"", "", ")"],
+#   ["\"${x}\\(1)\"", "", "${x}1"],
+#   ["\"\\\\(1)\"", "", "\\(1)"],
+#   ["\"a\\)b\"", "", "a)b"],
+#   ["\"\\(1 + 2)\\(3)\"", "", "33"],
 # ])
 def test_eval_string_interp(query, md, expected):
   assert_eq(_run(query, md), expected)
@@ -939,7 +948,6 @@ end
 #   ["select(5, false)", None],
 #   ["7 | select(true)", 7],
 #   ["chunk_by([1, 1, 2], identity)", [[1, 1], [2]]],
-#   ["flip(sub, 2, 10)", 8],
 # ])
 def test_eval_function_values_and_statement_calls(query, expected):
   assert_eq(_run(query, None), expected)
@@ -948,4 +956,41 @@ end
 def test_eval_bare_builtin_in_operand_is_a_function_value():
   assert_eq(_run("let fs = [len, 0] | fs[0]([1, 2, 3])", None), 3)
   | assert_eq(_run("[1, 2] | len > 0", None), false)
+end
+
+# -- syntax added in mq 0.12 --
+
+# @parametrize([
+#   ["[1 | add(2), 3]", [3, 3]],
+#   ["{a: 1 | add(2)}", {a: 3}],
+#   ["[...[1, 2], 3]", [1, 2, 3]],
+#   ["let a = {x: 1} | {...a, y: 2}", {x: 1, y: 2}],
+#   ["var n = 0 | while (n < 3): n += 1 | [...[n], if (n == 2): break: \"b\" else: 0] end", "b"],
+#   ["let d = {a: {b: 1}} | d.a.b", 1],
+#   ["let d = {\"a b\": 1} | d.\"a b\"", 1],
+#   ["{a: 1} | self.a", 1],
+#   ["var d = {a: {b: 1}} | d.a.b += 3 | d.a.b", 4],
+#   ["let d = {a: fn(x): x + 1;} | d.a(1)", 2],
+#   ["def f(k): fn(x): x + k; end f(1)(2)", 3],
+#   ["def f(a, *r): r; f(1, 2, 3)", [2, 3]],
+#   ["def f(a, *r): [a, r]; 1 | f()", [1, []]],
+#   ["def f(a, b = 2, *r): [a, b, r]; f(1)", [1, 2, []]],
+#   ["5 | 1 as x | [self, x]", [5, 1]],
+#   ["[1e3, 1.5e-2]", [1000, 0.015]],
+#   ["let in = 1 | in", 1],
+#   ["[is_function(len), is_function(1)]", [true, false]],
+#   ["let f = comp(fn(x): x + 1;, fn(x): x * 2;) | f(3)", 7],
+#   ["let f = partial(fn(a, b, c): [a, b, c];, 1) | f(2, 3)", [1, 2, 3]],
+# ])
+def test_eval_mq_0_12_syntax(query, expected):
+  assert_eq(_run(query, None), expected)
+end
+
+# @parametrize([
+#   ["[...1]"],
+#   ["{...[1]}"],
+#   ["def f(*a, b): 1; 1"],
+# ])
+def test_eval_mq_0_12_errors(query):
+  assert_eq(try: _run(query, None) catch: "err", "err")
 end

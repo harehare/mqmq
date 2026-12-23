@@ -7,9 +7,11 @@
 # The query is tokenized, parsed, and evaluated against the input markdown
 # nodes using mq's own built-in runtime as the execution substrate.
 
-import "lexer" |
-import "parser" |
+# `eval` is imported first: it makes loading the modules noticeably cheaper
+# (see docs/performance.md).
 import "eval" |
+import "parser" |
+import "lexer" |
 
 # Parse and compile once when the same query will be applied to multiple input
 # values. The result holds the AST and the closures compiled from it.

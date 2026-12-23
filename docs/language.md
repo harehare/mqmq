@@ -4,10 +4,10 @@
 
 - **Selectors**: all of mq's except `..`, `.<>`, `.[]`, `.[][]`
 - **Built-ins**: about 420; core ones are implemented here, the rest are forwarded to the host
-- **Expressions**: arithmetic, comparison, boolean, `??`, `=~`, `..` ranges, `@` conversion, `?` error suppression, string interpolation (`s"${x}"`)
-- **Bindings**: `let` / `var` (with array and dict destructuring), assignment operators
+- **Expressions**: arithmetic, comparison, boolean, `??`, `=~`, `..` ranges, `@` conversion, `?` error suppression, string interpolation (`s"${x}"`, `"\(x)"`), bytes (`b"..."`), `...` spread, `.key` access
+- **Bindings**: `let` / `var` (with array and dict destructuring), `expr as name`, assignment operators
 - **Control flow**: `if`/`elif`/`else`, `unless`, `while`, `until`, `loop`, `foreach`, `break`/`continue`, `try`/`catch(e)`, `match` with guards
-- **Functions**: `def`, `fn`, `->`, default parameters, parenthesis-free calls, first-class built-ins
+- **Functions**: `def`, `fn`, `->`, default and variadic (`*rest`) parameters, parenthesis-free calls, first-class built-ins
 - **Modules**: inline `module name: ... end` with `::`
 - **Streams**: `to_coroutine`, `stream_range`, `collect`, `take`, ...
 

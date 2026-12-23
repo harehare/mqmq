@@ -1,0 +1,111 @@
+# mqmq/eval/selectors.mq
+# Selectors (`.h1`, `.code`, `.url`, ...).
+
+let _HEADING_NAMES = {h1: true, h2: true, h3: true, h4: true, h5: true, h6: true}
+|
+
+# Predicate for a named selector, or None for an unknown name.
+def _sel_pred(name):
+  if (name == "h1"): fn(node): is_h1(node) end
+  elif (name == "h2"): fn(node): is_h2(node) end
+  elif (name == "h3"): fn(node): is_h3(node) end
+  elif (name == "h4"): fn(node): is_h4(node) end
+  elif (name == "h5"): fn(node): is_h5(node) end
+  elif (name == "h6"): fn(node): is_h6(node) end
+  elif (name == "h"): fn(node): _HEADING_NAMES[to_md_name(node)] != None end
+  elif (name == "code"): fn(node): is_code(node) end
+  elif (name == "list" || name == "list_item"): fn(node): is_list(node) end
+  elif (name == "table_cell"): fn(node): is_table_cell(node) end
+  elif (name == "table_align"): fn(node): is_table_align(node) end
+  elif (name == "table"): fn(node): is_table_cell(node) || is_table_align(node) end
+  elif (name == "blockquote"): fn(node): to_md_name(node) == "blockquote" end
+  elif (name == "thematic_break"): fn(node): to_md_name(node) == "Horizontal_rule" end
+  elif (name == "html"): fn(node): is_html(node) end
+  elif (name == "definition"): fn(node): to_md_name(node) == "definition" end
+  else: None
+end
+
+# Apply a host selector to a node or to every node of an array, keeping what it finds.
+def _apply_host_sel(f, value):
+  let found = map(if (is_array(value)): value else: [value], f)
+  | filter(found, fn(r): r != None end)
+end
+
+# Filter a value (array of nodes or a single node) by a selector predicate.
+def _apply_sel(pred, value):
+  if (is_array(value)):
+    filter(value, pred)
+  elif (pred(value)):
+    [value]
+  else:
+    []
+end
+
+# Host selectors without an interpreter-specific implementation.
+def _host_selector(name):
+  if (false): None
+  elif (name == "text"): fn(node): node | .text end
+  elif (name == "align"): fn(node): node | .align end
+  elif (name == "alt"): fn(node): node | .alt end
+  elif (name == "break"): fn(node): node | .break end
+  elif (name == "callout"): fn(node): node | .callout end
+  elif (name == "checked"): fn(node): node | .checked end
+  elif (name == "children"): fn(node): node | .children end
+  elif (name == "code_inline"): fn(node): node | .code_inline end
+  elif (name == "column"): fn(node): node | .column end
+  elif (name == "delete"): fn(node): node | .delete end
+  elif (name == "depth"): fn(node): node | .depth end
+  elif (name == "done"): fn(node): node | .done end
+  elif (name == "embed"): fn(node): node | .embed end
+  elif (name == "emphasis"): fn(node): node | .emphasis end
+  elif (name == "end_line"): fn(node): node | .end_line end
+  elif (name == "fence"): fn(node): node | .fence end
+  elif (name == "footnote"): fn(node): node | .footnote end
+  elif (name == "footnote_ref"): fn(node): node | .footnote_ref end
+  elif (name == "heading"): fn(node): node | .heading end
+  elif (name == "horizontal_rule"): fn(node): node | .horizontal_rule end
+  elif (name == "ident"): fn(node): node | .ident end
+  elif (name == "image"): fn(node): node | .image end
+  elif (name == "image_ref"): fn(node): node | .image_ref end
+  elif (name == "index"): fn(node): node | .index end
+  elif (name == "inline_math"): fn(node): node | .inline_math end
+  elif (name == "kind"): fn(node): node | .kind end
+  elif (name == "label"): fn(node): node | .label end
+  elif (name == "lang"): fn(node): node | .lang end
+  elif (name == "level"): fn(node): node | .level end
+  elif (name == "line"): fn(node): node | .line end
+  elif (name == "link"): fn(node): node | .link end
+  elif (name == "link_ref"): fn(node): node | .link_ref end
+  elif (name == "math"): fn(node): node | .math end
+  elif (name == "math_inline"): fn(node): node | .math_inline end
+  elif (name == "mdx_flow_expression"): fn(node): node | .mdx_flow_expression end
+  elif (name == "mdx_js_esm"): fn(node): node | .mdx_js_esm end
+  elif (name == "mdx_jsx_flow_element"): fn(node): node | .mdx_jsx_flow_element end
+  elif (name == "mdx_jsx_text_element"): fn(node): node | .mdx_jsx_text_element end
+  elif (name == "mdx_text_expression"): fn(node): node | .mdx_text_expression end
+  elif (name == "meta"): fn(node): node | .meta end
+  elif (name == "name"): fn(node): node | .name end
+  elif (name == "ordered"): fn(node): node | .ordered end
+  elif (name == "row"): fn(node): node | .row end
+  elif (name == "strong"): fn(node): node | .strong end
+  elif (name == "task"): fn(node): node | .task end
+  elif (name == "title"): fn(node): node | .title end
+  elif (name == "todo"): fn(node): node | .todo end
+  elif (name == "toml"): fn(node): node | .toml end
+  elif (name == "url"): fn(node): node | .url end
+  elif (name == "value"): fn(node): node | .value end
+  elif (name == "values"): fn(node): node | .values end
+  elif (name == "wikilink"): fn(node): node | .wikilink end
+  elif (name == "yaml"): fn(node): node | .yaml end
+  else: None
+end
+|
+
+# The function a selector applies to the current value.
+def compile_selector(name):
+  let pred = _sel_pred(name)
+  | let host = if (pred == None): _host_selector(name) else: None
+  | if (pred != None): fn(value): _apply_sel(pred, value) end
+    elif (host != None): fn(value): _apply_host_sel(host, value) end
+    else: fn(value): error("Unknown selector: ." + name) end
+end
