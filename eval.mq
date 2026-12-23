@@ -569,12 +569,36 @@ def _literal(ast):
     else: [false, None]
 end
 
+# `import` / `include`, with or without a binding of its value.
+def _is_import(ast):
+  ast[:kind] == "import" || (ast[:kind] == "let" && ast[:val][:kind] == "import")
+end
+
 # Elements are evaluated for their value alone: a literal exports no bindings.
+# Only the modules imported by an element reach the other elements and the code
+# after the literal.
 def _comp_arr(ast):
   let lit = _literal(ast)
   | if (lit[0]): _comp_const(lit[1])
-    elif (_has_spread(ast)): _comp_arr_spread(ast)
-    else: _comp_arr_items(ast)
+    elif (any(ast[:items], _is_import)): _comp_arr_imports(ast)
+    else: _comp_arr_values(ast)
+end
+
+def _comp_arr_imports(ast):
+  let imports = foreach (a, ast[:items]):
+    if (!_is_import(a)): continue
+    else: _as_x(_comp_import(if (a[:kind] == "let"): a[:val] else: a))
+  end
+  | let items = _comp_arr_values(ast)[1]
+  | [false, fn(value, env):
+      var cur_env = env
+      | foreach (run, imports): cur_env = run(value, cur_env)[:env] end
+      | {val: items(value, cur_env), env: cur_env}
+    end]
+end
+
+def _comp_arr_values(ast):
+  if (_has_spread(ast)): _comp_arr_spread(ast) else: _comp_arr_items(ast)
 end
 
 # The elements a `...x` contributes to an array literal, or a dict's entries to
@@ -972,14 +996,26 @@ def _comp_module(ast):
       | let inner = bx(value, env)
       | let after_keys = keys(inner[:env])
       | let new_keys = after_keys[orig_len:len(after_keys)]
-      | var new_env = env
+      # Imports in the body stay available after the module, under their own names.
+      | let imports = inner[:env][builtins::_IMPORTS]
+      | var new_env = if (imports == None): env else: set(env, builtins::_IMPORTS, imports)
       | var i = 0
       | while (i < len(new_keys)):
-          new_env = set(new_env, name + "::" + new_keys[i], inner[:env][new_keys[i]])
+          if (new_keys[i] != builtins::_IMPORTS):
+            new_env = set(new_env, name + "::" + new_keys[i], inner[:env][new_keys[i]])
           | i += 1
         end
       | {val: value, env: new_env}
     end]
+end
+
+# `import` / `include`: the module's functions become available in the scope
+# where it runs, and the value passes through. A module that is not supported
+# only shows once one of its functions is called.
+def _comp_import(ast):
+  let added = builtins::_import_entries(ast["module"], ast[:prefix])
+  | if (len(added) == 0): [true, fn(value, env): value end]
+    else: [false, fn(value, env): {val: value, env: builtins::_add_imports(env, added)} end]
 end
 
 # ── control flow ──────────────────────────────────────────────────────────────
@@ -1356,6 +1392,7 @@ def _comp(ast):
     elif (k == "trysuppress"): _comp_trysuppress(ast)
     elif (k == "match"): _comp_match(ast)
     elif (k == "module"): _comp_module(ast)
+    elif (k == "import"): _comp_import(ast)
     else: [true, fn(value, env): error("Unknown AST kind: " + to_string(k)) end]
 end
 

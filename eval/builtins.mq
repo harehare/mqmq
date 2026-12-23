@@ -195,13 +195,6 @@ let _BY_COUNT = {
 # one. Built-ins with optional arguments or their own handling of a missing
 # receiver (`take`, `join`, `head`, `to_h`, `to_code`, ...) are not listed.
 let _RECEIVER_ARITY = {
-  "json::json_pointer_to_path": 2, "json::json_pointer_get": 2, "json::json_pointer_has": 2,
-  "json::json_pointer_set": 3, "json::json_pointer_del": 2, "json::json_diff": 2,
-  "json::json_patch": 2, "json::json_merge_patch": 2, "json::merge3": 3,
-  "xml::xml_find_all": 2, "xml::xml_find": 2, "xml::xml_attr": 2,
-  "csv::csv_needs_quote": 2, "csv::csv_parse_with_delimiter": 3, "csv::csv_parse": 2,
-  "csv::tsv_parse": 2, "csv::psv_parse": 2, "csv::csv_stringify": 2,
-  "csv::constant_fill": 2, "csv::sort_rows": 2,
   "map": 2, "filter": 2, "flat_map": 2, "sort_by": 2, "group_by": 2, "each": 2, "any": 2, "all": 2,
   "split": 2, "contains": 2, "starts_with": 2, "ends_with": 2, "regex_match": 2, "get": 2, "del": 2,
   "push": 2, "attr": 2, "zip": 2, "select": 2, "fold": 3, "replace": 3, "gsub": 3, "set": 3,
@@ -467,10 +460,6 @@ def _library_builtin(name):
   elif (name == "chomp"): _one(chomp)
   elif (name == "combinations"): _one(combinations)
   elif (name == "common_indent"): _one(common_indent)
-  elif (name == "html::html_parse"): _one(html::html_parse)
-  elif (name == "html::html_stringify"): _one(html::html_stringify)
-  elif (name == "html::html_text"): _one(html::html_text)
-  elif (name == "html::html_to_json"): _one(html::html_to_json)
   elif (name == "cumavg"): _one(cumavg)
   elif (name == "cumsum"): _one(cumsum)
   elif (name == "dedent"): _one(dedent)
@@ -532,10 +521,6 @@ def _library_builtin(name):
   elif (name == "variance"): _one(variance)
   elif (name == "words"): _one(words)
   elif (name == "zip"): _two(zip)
-  elif (name == "html::html_find_all"): _two(html::html_find_all)
-  elif (name == "html::html_find"): _two(html::html_find)
-  elif (name == "html::html_attr"): _two(html::html_attr)
-  elif (name == "html::html_select"): _two(html::html_select)
   elif (name == "bsearch"): _one_or_two(bsearch)
   elif (name == "chunks"): _one_or_two(chunks)
   elif (name == "count_substr"): _one_or_two(count_substr)
@@ -612,61 +597,112 @@ def _library_builtin(name):
   else: None
 end
 
-# Functions of the standard data-format modules, called as `json::json_parse`.
-def _module_builtin(name):
+# ── standard modules ─────────────────────────────────────────────────────────
+
+# Functions of a standard module as {name: [implementation, arity]}, or None for
+# a module that is not available. As with _RECEIVER_ARITY, a call with one
+# argument fewer than `arity` gets the call's value as its first one.
+def _module_exports(name):
   if (false): None
-  elif (name == "json::json_parse"): _one(json::json_parse)
-  elif (name == "json::json_try_parse"): _one(json::json_try_parse)
-  elif (name == "json::json_stringify"): _one_or_two(json::json_stringify)
-  elif (name == "json::json_pointer_to_path"): _two(json::json_pointer_to_path)
-  elif (name == "json::json_pointer_from_path"): _one(json::json_pointer_from_path)
-  elif (name == "json::json_pointer_get"): _two(json::json_pointer_get)
-  elif (name == "json::json_pointer_has"): _two(json::json_pointer_has)
-  elif (name == "json::json_pointer_set"): _by_count(json::json_pointer_set)
-  elif (name == "json::json_pointer_del"): _two(json::json_pointer_del)
-  elif (name == "json::json_diff"): _by_count(json::json_diff)
-  elif (name == "json::json_patch"): _two(json::json_patch)
-  elif (name == "json::json_merge_patch"): _two(json::json_merge_patch)
-  elif (name == "json::merge3"): _by_count(json::merge3)
-  elif (name == "json::json_to_markdown_table"): _one(json::json_to_markdown_table)
-  elif (name == "json::to_frontmatter"): _one(json::to_frontmatter)
-  elif (name == "yaml::yaml_parse"): _one(yaml::yaml_parse)
-  elif (name == "yaml::yaml_try_parse"): _one(yaml::yaml_try_parse)
-  elif (name == "yaml::yaml_stringify"): _one(yaml::yaml_stringify)
-  elif (name == "yaml::yaml_to_markdown_table"): _one(yaml::yaml_to_markdown_table)
-  elif (name == "yaml::yaml_to_json"): _one(yaml::yaml_to_json)
-  elif (name == "yaml::to_frontmatter"): _one(yaml::to_frontmatter)
-  elif (name == "toml::toml_parse"): _one(toml::toml_parse)
-  elif (name == "toml::toml_try_parse"): _one(toml::toml_try_parse)
-  elif (name == "toml::toml_stringify"): _one(toml::toml_stringify)
-  elif (name == "toml::toml_to_json"): _one(toml::toml_to_json)
-  elif (name == "toml::toml_to_markdown_table"): _one(toml::toml_to_markdown_table)
-  elif (name == "toml::to_frontmatter"): _one(toml::to_frontmatter)
-  elif (name == "xml::xml_parse"): _one(xml::xml_parse)
-  elif (name == "xml::xml_try_parse"): _one(xml::xml_try_parse)
-  elif (name == "xml::xml_stringify"): _one(xml::xml_stringify)
-  elif (name == "xml::xml_to_markdown_table"): _one(xml::xml_to_markdown_table)
-  elif (name == "xml::xml_find_all"): _two(xml::xml_find_all)
-  elif (name == "xml::xml_find"): _two(xml::xml_find)
-  elif (name == "xml::xml_attr"): _two(xml::xml_attr)
-  elif (name == "xml::xml_text"): _one(xml::xml_text)
-  elif (name == "xml::xml_to_json"): _one(xml::xml_to_json)
-  elif (name == "csv::csv_needs_quote"): _two(csv::csv_needs_quote)
-  elif (name == "csv::csv_parse_with_delimiter"): _by_count(csv::csv_parse_with_delimiter)
-  elif (name == "csv::csv_parse"): _two(csv::csv_parse)
-  elif (name == "csv::tsv_parse"): _two(csv::tsv_parse)
-  elif (name == "csv::psv_parse"): _two(csv::psv_parse)
-  elif (name == "csv::csv_stringify"): _two(csv::csv_stringify)
-  elif (name == "csv::csv_to_markdown_table"): _one(csv::csv_to_markdown_table)
-  elif (name == "csv::csv_to_json"): _one(csv::csv_to_json)
-  elif (name == "csv::constant_fill"): _by_count(csv::constant_fill)
-  elif (name == "csv::sort_rows"): _by_count(csv::sort_rows)
-  elif (name == "toon::toon_stringify"): _one(toon::toon_stringify)
-  elif (name == "toon::toon_parse"): _one(toon::toon_parse)
-  elif (name == "toon::toon_try_parse"): _one(toon::toon_try_parse)
-  elif (name == "cbor::cbor_parse"): _one(cbor::cbor_parse)
-  elif (name == "cbor::cbor_stringify"): _one(cbor::cbor_stringify)
+  elif (name == "json"): {
+    "json_parse": [_one(json::json_parse), 1],
+    "json_try_parse": [_one(json::json_try_parse), 1],
+    "json_stringify": [_one_or_two(json::json_stringify), 1],
+    "json_pointer_to_path": [_two(json::json_pointer_to_path), 2],
+    "json_pointer_from_path": [_one(json::json_pointer_from_path), 1],
+    "json_pointer_get": [_two(json::json_pointer_get), 2],
+    "json_pointer_has": [_two(json::json_pointer_has), 2],
+    "json_pointer_set": [_by_count(json::json_pointer_set), 3],
+    "json_pointer_del": [_two(json::json_pointer_del), 2],
+    "json_diff": [_by_count(json::json_diff), 2],
+    "json_patch": [_two(json::json_patch), 2],
+    "json_merge_patch": [_two(json::json_merge_patch), 2],
+    "merge3": [_by_count(json::merge3), 3],
+    "json_to_markdown_table": [_one(json::json_to_markdown_table), 1],
+    "to_frontmatter": [_one(json::to_frontmatter), 1]
+  }
+  elif (name == "yaml"): {
+    "yaml_parse": [_one(yaml::yaml_parse), 1],
+    "yaml_try_parse": [_one(yaml::yaml_try_parse), 1],
+    "yaml_stringify": [_one(yaml::yaml_stringify), 1],
+    "yaml_to_markdown_table": [_one(yaml::yaml_to_markdown_table), 1],
+    "yaml_to_json": [_one(yaml::yaml_to_json), 1],
+    "to_frontmatter": [_one(yaml::to_frontmatter), 1]
+  }
+  elif (name == "toml"): {
+    "toml_parse": [_one(toml::toml_parse), 1],
+    "toml_try_parse": [_one(toml::toml_try_parse), 1],
+    "toml_stringify": [_one(toml::toml_stringify), 1],
+    "toml_to_json": [_one(toml::toml_to_json), 1],
+    "toml_to_markdown_table": [_one(toml::toml_to_markdown_table), 1],
+    "to_frontmatter": [_one(toml::to_frontmatter), 1]
+  }
+  elif (name == "xml"): {
+    "xml_parse": [_one(xml::xml_parse), 1],
+    "xml_try_parse": [_one(xml::xml_try_parse), 1],
+    "xml_stringify": [_one(xml::xml_stringify), 1],
+    "xml_to_markdown_table": [_one(xml::xml_to_markdown_table), 1],
+    "xml_find_all": [_two(xml::xml_find_all), 2],
+    "xml_find": [_two(xml::xml_find), 2],
+    "xml_attr": [_two(xml::xml_attr), 2],
+    "xml_text": [_one(xml::xml_text), 1],
+    "xml_to_json": [_one(xml::xml_to_json), 1]
+  }
+  elif (name == "csv"): {
+    "csv_needs_quote": [_two(csv::csv_needs_quote), 2],
+    "csv_parse_with_delimiter": [_by_count(csv::csv_parse_with_delimiter), 3],
+    "csv_parse": [_two(csv::csv_parse), 2],
+    "tsv_parse": [_two(csv::tsv_parse), 2],
+    "psv_parse": [_two(csv::psv_parse), 2],
+    "csv_stringify": [_two(csv::csv_stringify), 2],
+    "csv_to_markdown_table": [_one(csv::csv_to_markdown_table), 1],
+    "csv_to_json": [_one(csv::csv_to_json), 1],
+    "constant_fill": [_by_count(csv::constant_fill), 2],
+    "sort_rows": [_by_count(csv::sort_rows), 2]
+  }
+  elif (name == "toon"): {
+    "toon_stringify": [_one(toon::toon_stringify), 1],
+    "toon_parse": [_one(toon::toon_parse), 1],
+    "toon_try_parse": [_one(toon::toon_try_parse), 1]
+  }
+  elif (name == "cbor"): {
+    "cbor_parse": [_one(cbor::cbor_parse), 1],
+    "cbor_stringify": [_one(cbor::cbor_stringify), 1]
+  }
+  elif (name == "html"): {
+    "html_parse": [_one(html::html_parse), 1],
+    "html_stringify": [_one(html::html_stringify), 1],
+    "html_text": [_one(html::html_text), 1],
+    "html_to_json": [_one(html::html_to_json), 1],
+    "html_find_all": [_two(html::html_find_all), 2],
+    "html_find": [_two(html::html_find), 2],
+    "html_attr": [_two(html::html_attr), 2],
+    "html_select": [_two(html::html_select), 2]
+  }
   else: None
+end
+
+# The env entry holding the functions that `import` / `include` made available,
+# keyed by the name they are called with.
+let _IMPORTS = "__imports__"
+|
+
+# The functions of a standard module, keyed by `prefix` + name.
+def _import_entries(module_name, prefix):
+  let exports = _module_exports(module_name)
+  | if (exports == None): []
+    else: foreach (e, entries(exports)): [prefix + e[0], e[1]] end
+end
+
+# Later imports replace only the names they share with earlier ones.
+def _add_imports(env, added):
+  let current = env[_IMPORTS]
+  | set(env, _IMPORTS, dict(if (current == None): added else: entries(current) + added))
+end
+
+def _imported(name, env):
+  let imports = env[_IMPORTS]
+  | if (imports == None): None else: imports[name]
 end
 
 # ── lookup ───────────────────────────────────────────────────────────────────
@@ -693,18 +729,29 @@ def _builtin_lookup(name):
       end
     elif (_BY_COUNT[name] != None): _by_count(_BY_COUNT[name])
     else do
-      let library = if (contains(name, "::")): _module_builtin(name) else: None
-      | let library = if (library != None): library else: _library_builtin(name)
+      let library = _library_builtin(name)
       | if (library != None): library else: _special_builtin(name)
     end
 end
 
-# The built-in for `name`; a name that is not a built-in resolves to an
-# implementation that reports it as unknown.
+# Call `impl`, passing the call's value ahead of the arguments when exactly one
+# is missing.
+def _call_filled(impl, arity, a0, a1, a2, n, value, env):
+  if (n > 0 && arity == n + 1): impl(value, a0, a1, arity, value, env)
+  else: impl(a0, a1, a2, n, value, env)
+end
+
+# The built-in for `name`. Any other name is looked up among the imported
+# functions when it is called, since that depends on the imports that have run
+# in its scope, and reported as unknown if it is not there.
 def _builtin_impl(name):
   let impl = _builtin_lookup(name)
   | if (impl != None): impl
-    else: fn(a0, a1, a2, n, value, env): error("Unknown function: " + name) end
+    else: fn(a0, a1, a2, n, value, env):
+      let export = _imported(name, env)
+      | if (export == None): error("Unknown function: " + name)
+        else: _call_filled(export[0], export[1], a0, a1, a2, n, value, env)
+    end
 end
 
 # Evaluate a built-in function call.
@@ -718,22 +765,21 @@ def _eval_builtin(name, args_vals, value, env):
       n, value, env)
 end
 
-# A built-in used as a value, e.g. `map(xs, len)` or `let f = to_string`: a
-# function value of up to three parameters that hands them to the built-in.
-let _BUILTIN_PARAMS = [{name: "a", default: None}, {name: "b", default: None}, {name: "c", default: None}]
-|
-
+# A built-in or imported function used as a value, e.g. `map(xs, len)` or
+# `let f = to_string`. `native` receives the argument count, so that an explicit
+# None counts as an argument just as in a direct call.
 def _builtin_value(name, env):
-  if (_builtin_lookup(name) == None): error("Unknown function: " + name)
-  else do
-    let impl = _builtin_impl(name)
-    | {kind: "fn", params: _BUILTIN_PARAMS, body: {kind: "builtin", name: name}, env: env,
-        dflt: [None, None, None], req: 1,
-        code: fn(value, call_env):
-          let a = call_env["a"]
-          | let b = call_env["b"]
-          | let c = call_env["c"]
-          | impl(a, b, c, if (c != None): 3 elif (b != None): 2 else: 1, value, call_env)
-        end}
-  end
+  let impl = _builtin_lookup(name)
+  | let export = if (impl == None): _imported(name, env) else: [impl, _RECEIVER_ARITY[name]]
+  | if (export == None): error("Unknown function: " + name)
+    else do
+      let run = export[0]
+      | let arity = export[1]
+      | {kind: "fn", params: [{name: "args", default: None, rest: true}], body: {kind: "builtin", name: name}, env: {},
+          dflt: [None], req: 0, rest: true,
+          native: fn(a0, a1, a2, n, value):
+            if (n > 3): error("Invalid number of arguments in \"" + name + "\", expected at most 3, got " + to_string(n))
+            else: _call_filled(run, arity, a0, a1, a2, n, value, env)
+          end}
+    end
 end

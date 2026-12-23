@@ -38,6 +38,7 @@
 #   ident  {kind:"ident",  name}
 #   atom   {kind:"atom",   name}             - :foo as value
 #   self   {kind:"self"}
+#   import {kind:"import", module, prefix}   - import "json" as j (prefix "j::"), include "json" (prefix "")
 #   break  {kind:"break",  val}               - break / break expr
 #   continue {kind:"continue"}
 #   try    {kind:"try",    body, catch_var, catch_body}  - try: ... catch: ... / catch(e): ...
@@ -82,9 +83,8 @@ end
 # ── public entry point ────────────────────────────────────────────────────────
 
 # Parse a token list produced by lex() and return the root AST node.
-def mq_parse(source_tokens):
-  let tokens = _resolve_module_aliases(source_tokens)
-  | let r = _parse_pipe_list(tokens, 0)
+def mq_parse(tokens):
+  let r = _parse_pipe_list(tokens, 0)
   | let pos = r[:pos]
   # A final `;` or `end` may close the program, as in mq.
   | let tail = if (_at_op(tokens, pos, ";") || (tokens[pos][:t] == "kw" && tokens[pos][:v] == "end")): pos + 1 else: pos
@@ -664,7 +664,7 @@ end
 
 # Nodes that `.key` can follow: `d.a`, `self.a`, `f().a`, `.h1.depth`.
 | let _KEY_BASES = {
-  "ident": true, "self": true, "call": true, "apply": true, "idx": true,
+  "ident": true, "self": true, "import": true, "call": true, "apply": true, "idx": true,
   "dkey": true, "slice": true, "sel": true, "pipe": true, "dict": true,
 }
 |
@@ -741,33 +741,16 @@ def _parse_call_args(toks, pos):
   | {args: list[:items], pos: _expect_op(toks, list[:pos], ")")}
 end
 
-# `import "html"` / `include "x"`: the host standard modules are always
-# available, so the expression leaves the value unchanged. As in mq, the first
+# `import "json" as j` / `include "json"`: `prefix` is what the module's
+# functions are called with ("j::", or "" for an include). As in mq, the first
 # `as` of an import names the module, not a variable; a later `as` (or one after
 # an include) binds the value, like after any expression.
 def _parse_module_directive(toks, pos):
-  let named = toks[pos][:v] == "import" && _at_alias(toks, pos + 2)
-  | {node: {kind: "self"}, pos: if (named): pos + 4 else: pos + 2}
-end
-
-# Rewrite `alias::name` to `module::name` for every `import "module" as alias`.
-# String interpolations are parsed separately and do not see these aliases.
-def _resolve_module_aliases(toks):
-  if (!any(toks, fn(tok): tok[:t] == "kw" && tok[:v] == "import" end)): toks
-  else do
-    var aliases = {}
-    | var out = []
-    | var i = 0
-    | while (i < len(toks)):
-        let tok = toks[i]
-        | if (tok[:t] == "kw" && tok[:v] == "import" && toks[i + 1][:t] == "str" && _at_alias(toks, i + 2)):
-            aliases = set(aliases, toks[i + 3][:v], toks[i + 1][:v])
-        | let target = if (tok[:t] == "ident" && toks[i + 1][:v] == "::"): aliases[tok[:v]] else: None
-        | out += [if (target == None): tok else: set(tok, "v", target)]
-        | i += 1
-      end
-    | out
-  end
+  let module_name = toks[pos + 1][:v]
+  | if (toks[pos][:v] == "include"): {node: {kind: "import", "module": module_name, prefix: ""}, pos: pos + 2}
+    elif (_at_alias(toks, pos + 2)):
+      {node: {kind: "import", "module": module_name, prefix: toks[pos + 3][:v] + "::"}, pos: pos + 4}
+    else: {node: {kind: "import", "module": module_name, prefix: module_name + "::"}, pos: pos + 2}
 end
 
 # ── primary ────────────────────────────────────────────────────────────────────

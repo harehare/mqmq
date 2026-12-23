@@ -2,7 +2,9 @@
 # Calling mqmq function values, which are
 # {kind: "fn", name, params, body, env, code, dflt, req, rest}: `code` and `dflt` are
 # the compiled body and parameter defaults, `req` the number of parameters
-# without a default and `rest` whether the last one is `*name`.
+# without a default and `rest` whether the last one is `*name`. A built-in used
+# as a value has `rest` set and, instead of `code`, `native`: a
+# `fn(a0, a1, a2, n, value)` taking up to three arguments and their count.
 
 import "eval/ops" as ops
 |
@@ -38,6 +40,14 @@ end
 # A function whose last parameter is `*name` collects the arguments past the
 # others into an array.
 def _call_variadic(fn_val, supplied_args, value, env):
+  if (fn_val[:native] != None) do
+      let n = len(supplied_args)
+      | fn_val[:native](if (n > 0): supplied_args[0] else: value, supplied_args[1], supplied_args[2], n, value)
+    end
+  else: _call_rest(fn_val, supplied_args, value, env)
+end
+
+def _call_rest(fn_val, supplied_args, value, env):
   let params = fn_val[:params]
   | let fixed = len(params) - 1
   | let req = fn_val[:req]
@@ -125,7 +135,8 @@ end
 
 # Apply a single-arg fn closure to one argument.
 def _apply1(fn_val, arg, env):
-  if (fn_val[:rest] == true): _call_variadic(fn_val, [arg], arg, env)
+  if (fn_val[:native] != None): fn_val[:native](arg, None, None, 1, arg)
+  elif (fn_val[:rest] == true): _call_variadic(fn_val, [arg], arg, env)
   else do
     let p = if (len(fn_val[:params]) == 0): "_" else: fn_val[:params][0][:name]
     | let call_env = set(fn_val[:env], p, arg)
