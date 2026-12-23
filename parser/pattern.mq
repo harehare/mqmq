@@ -1,0 +1,106 @@
+# mqmq/parser/pattern.mq
+# Patterns of `match` arms and `let` / `var` destructuring.
+#
+# A pattern that only binds names (`[a, ..rest]`, `{name, age}`) becomes an
+# arraypat {names, rest} or dictpat {names} node. One with nested patterns,
+# literals or `key: pattern` entries becomes a parraypat {items, rest} or
+# pdictpat {entries: [{key, pat}]} node. The other kinds are wildpat, bindpat,
+# typepat, litpat and orpat.
+
+include "parser/cursor"
+|
+
+# True when the brackets opened at `pos` hold only names, `,` and `..`.
+def _pattern_is_simple(toks, pos):
+  let closer = _find_closer(toks, pos + 1)
+  | var simple = true
+  | var i = pos + 1
+  | while (simple && i < closer):
+      let tok = toks[i]
+      | if (!(tok[:t] == "ident" || tok[:v] == "," || tok[:v] == "..")): simple = false
+      | i += 1
+    end
+  | simple
+end
+
+def _parse_array_item(toks, pos):
+  if (_at_op(toks, pos, "..")):
+    {node: {kind: "restpat", name: _expect_t(toks, pos + 1, "ident")[:v]}, pos: pos + 2}
+  else:
+    _parse_match_pattern(toks, pos)
+end
+
+def _parse_array_pattern(toks, pos):
+  let simple = _pattern_is_simple(toks, pos)
+  | let list = _parse_list(toks, pos + 1, "]", _parse_array_item)
+  | let end_pos = _expect_v(toks, list[:pos], "]")
+  | let rests = filter(list[:items], fn(p): p[:kind] == "restpat" end)
+  | let rest = if (is_empty(rests)): None else: last(rests)[:name]
+  | let items = if (is_empty(rests)): list[:items] else: filter(list[:items], fn(p): p[:kind] != "restpat" end)
+  | if (simple):
+      {node: {kind: "arraypat", names: map(items, fn(p): if (p[:kind] == "wildpat"): "_" else: p[:name] end), rest: rest}, pos: end_pos}
+    else:
+      {node: {kind: "parraypat", items: items, rest: rest}, pos: end_pos}
+end
+
+# `name` (shorthand for `name: name`) or `name: pattern`.
+def _parse_dict_entry(toks, pos):
+  let key = _expect_t(toks, pos, "ident")[:v]
+  | if (_at_op(toks, pos + 1, ":")) do
+      let pr = _parse_match_pattern(toks, pos + 2)
+      | {node: {key: key, pat: pr[:node]}, pos: pr[:pos]}
+    end
+    else: {node: {key: key, pat: {kind: "bindpat", name: key}}, pos: pos + 1}
+end
+
+def _parse_dict_pattern(toks, pos):
+  let simple = _pattern_is_simple(toks, pos)
+  | let list = _parse_list(toks, pos + 1, "}", _parse_dict_entry)
+  | let end_pos = _expect_v(toks, list[:pos], "}")
+  | if (simple):
+      {node: {kind: "dictpat", names: map(list[:items], fn(e): e[:key] end)}, pos: end_pos}
+    else:
+      {node: {kind: "pdictpat", entries: list[:items]}, pos: end_pos}
+end
+
+def _parse_destructure_pattern(toks, pos):
+  if (_at_v(toks, pos, "[")): _parse_array_pattern(toks, pos)
+  else: _parse_dict_pattern(toks, pos)
+end
+
+# Or-pattern: p1 || p2 || p3
+def _parse_match_pattern(toks, pos):
+  let pr = _parse_match_pattern_atom(toks, pos)
+  | var node = pr[:node]
+  | var cur  = pr[:pos]
+  | while (_at_op(toks, cur, "||")):
+      let rr = _parse_match_pattern_atom(toks, cur + 1)
+      | node = {kind: "orpat", left: node, right: rr[:node]}
+      | cur  = rr[:pos]
+    end
+  | {node: node, pos: cur}
+end
+
+def _parse_match_pattern_atom(toks, pos):
+  let tok = toks[pos]
+  | if (tok[:t] == "ident" && tok[:v] == "_"):
+      {node: {kind: "wildpat"}, pos: pos + 1}
+    elif (tok[:t] == "atom"):
+      {node: {kind: "typepat", name: tok[:v]}, pos: pos + 1}
+    elif (tok[:t] == "num"):
+      {node: {kind: "litpat", val: {kind: "num", val: to_number(tok[:v])}}, pos: pos + 1}
+    elif (tok[:t] == "str"):
+      {node: {kind: "litpat", val: {kind: "str", val: tok[:v]}}, pos: pos + 1}
+    elif (tok[:t] == "bool"):
+      {node: {kind: "litpat", val: {kind: "bool", val: tok[:v] == "true"}}, pos: pos + 1}
+    elif (tok[:t] == "none"):
+      {node: {kind: "litpat", val: {kind: "none"}}, pos: pos + 1}
+    elif (tok[:v] == "["):
+      _parse_array_pattern(toks, pos)
+    elif (tok[:v] == "{"):
+      _parse_dict_pattern(toks, pos)
+    elif (tok[:t] == "ident"):
+      {node: {kind: "bindpat", name: tok[:v]}, pos: pos + 1}
+    else:
+      _syntax_error(toks, pos, "Invalid match pattern at token: " + to_string(tok[:v]))
+end

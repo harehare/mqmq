@@ -215,7 +215,8 @@ def test_default_parameter_reads_batched_bindings_in_large_closure():
   let captured = dict(map(range(0, 127), fn(i): ["k" + to_string(i), i] end))
   | let params = map(range(0, 63), fn(i): {name: "p" + to_string(i), default: None} end) +
       [{name: "last", default: {kind: "bin", op: "+", left: {kind: "ident", name: "p0"}, right: {kind: "ident", name: "p63"}}}]
-  | let fn_val = {kind: "fn", name: "sum", params: params, body: {kind: "ident", name: "last"}, env: captured}
+  | let def_ast = {kind: "def", name: "sum", params: params, body: {kind: "ident", name: "last"}}
+  | let fn_val = eval::mq_eval(def_ast, None, captured)[:env][:sum]
   | let args = map(range(0, 63), fn(i): {kind: "num", val: i} end)
   | let call = {kind: "call", name: "sum", args: args}
   | assert_eq(eval::mq_eval(call, None, {sum: fn_val})[:val], 63)
@@ -275,6 +276,14 @@ end
 #   ["s\"x${\"}\"}y\"", "", "x}y"],
 #   ["s\"${to_bytes(\"hi\")}\"", "", "6869"],
 #   ["s\"${from_hex(\"ff\")}\"", "", "ff"],
+#   ["let v = \"Hello\" | \"\\(v) World!\"", "", "Hello World!"],
+#   ["\"v=\\(1 | add(2)) w=\\(\"ab\" | upcase())\"", "", "v=3 w=AB"],
+#   ["\"a\\(\"b\\(1 + 1)c\")d\"", "", "ab2cd"],
+#   ["\"\\(\")\")\"", "", ")"],
+#   ["\"${x}\\(1)\"", "", "${x}1"],
+#   ["\"\\\\(1)\"", "", "\\(1)"],
+#   ["\"a\\)b\"", "", "a)b"],
+#   ["\"\\(1 + 2)\\(3)\"", "", "33"],
 # ])
 def test_eval_string_interp(query, md, expected):
   assert_eq(_run(query, md), expected)
@@ -939,7 +948,6 @@ end
 #   ["select(5, false)", None],
 #   ["7 | select(true)", 7],
 #   ["chunk_by([1, 1, 2], identity)", [[1, 1], [2]]],
-#   ["flip(sub, 2, 10)", 8],
 # ])
 def test_eval_function_values_and_statement_calls(query, expected):
   assert_eq(_run(query, None), expected)
@@ -948,4 +956,197 @@ end
 def test_eval_bare_builtin_in_operand_is_a_function_value():
   assert_eq(_run("let fs = [len, 0] | fs[0]([1, 2, 3])", None), 3)
   | assert_eq(_run("[1, 2] | len > 0", None), false)
+end
+
+# -- syntax added in mq 0.12 --
+
+# @parametrize([
+#   ["[1 | add(2), 3]", [3, 3]],
+#   ["{a: 1 | add(2)}", {a: 3}],
+#   ["[...[1, 2], 3]", [1, 2, 3]],
+#   ["let a = {x: 1} | {...a, y: 2}", {x: 1, y: 2}],
+#   ["var n = 0 | while (n < 3): n += 1 | [...[n], if (n == 2): break: \"b\" else: 0] end", "b"],
+#   ["let d = {a: {b: 1}} | d.a.b", 1],
+#   ["let d = {\"a b\": 1} | d.\"a b\"", 1],
+#   ["{a: 1} | self.a", 1],
+#   ["var d = {a: {b: 1}} | d.a.b += 3 | d.a.b", 4],
+#   ["let d = {a: fn(x): x + 1;} | d.a(1)", 2],
+#   ["def f(k): fn(x): x + k; end f(1)(2)", 3],
+#   ["def f(a, *r): r; f(1, 2, 3)", [2, 3]],
+#   ["def f(a, *r): [a, r]; 1 | f()", [1, []]],
+#   ["def f(a, b = 2, *r): [a, b, r]; f(1)", [1, 2, []]],
+#   ["5 | 1 as x | [self, x]", [5, 1]],
+#   ["[1e3, 1.5e-2]", [1000, 0.015]],
+#   ["let in = 1 | in", 1],
+#   ["[is_function(len), is_function(1)]", [true, false]],
+#   ["let f = comp(fn(x): x + 1;, fn(x): x * 2;) | f(3)", 7],
+#   ["let f = partial(fn(a, b, c): [a, b, c];, 1) | f(2, 3)", [1, 2, 3]],
+#   # Variadic callbacks collect their arguments into an array.
+#   ["map([1, 2], fn(*r): r;)", [[1], [2]]],
+#   ["map([1, 2], fn(a, *r): [a, r];)", [[1, []], [2, []]]],
+#   ["map([1, 2], partial(fn(x, y): x + y;, 10))", [11, 12]],
+#   ["filter([1, 2], fn(*r): r == [2];)", [2]],
+#   ["flat_map([1, 2], fn(*r): [r];)", [1, 2]],
+#   ["fold([1, 2], 0, fn(*r): r;)", [[0, 1], 2]],
+#   ["map_values({a: 1}, fn(*r): r;)", {a: [1]}],
+#   ["accumulate([1, 2], 0, fn(*r): r;)", [[0, 1], [[0, 1], 2]]],
+#   # Dot access as a right operand and on a dict literal.
+#   ["let d = {a: 2} | 1 + d.a", 3],
+#   ["let d = {a: 2} | 1 + d.\"a\"", 3],
+#   ["{a: 2}.a", 2],
+#   ["({a: 2}).a", 2],
+#   # A missing value spreads as empty.
+#   ["[1, ...None, 2]", [1, 2]],
+#   ["{a: 1, ...None}", {a: 1}],
+#   ["let d = {} | [1, ...d[\"a\"], 2]", [1, 2]],
+#   # `as` binds the expression it follows.
+#   ["5 | let y = 1 as x | [self, y, x]", [5, 5, 1]],
+#   ["5 | if (true): 2 as x else: 3 | [self, x]", [5, 2]],
+#   ["5 | [1 as x, 2]", [5, 2]],
+#   ["5 | {a: 1 as x}", {a: 5}],
+#   # Piped receivers.
+#   ["[1, 2] | in(2)", true],
+#   ["[{id: 2}] | join_by([{uid: 2}], \"id\", \"uid\")", [{id: 2, uid: 2}]],
+#   ["(to_markdown(\"# a\") | structural_diff(to_markdown(\"# a\"))) | len", 0],
+#   # Optional fourth arguments.
+#   ["top_by([1, 2, 3, 4], identity, 1, fn(x): x % 2;)", {"1": [3], "0": [4]}],
+#   ["stats_by([{k: 1, v: 2}], fn(r): r[\"k\"];, fn(r): r[\"v\"];, [\"sum\"])", [{group: "1", count: 1, sum: 2}]],
+#   ["to_hex(b\"\\0a\")", "0061"],
+# ])
+def test_eval_mq_0_12_syntax(query, expected):
+  assert_eq(_run(query, None), expected)
+end
+
+# @parametrize([
+#   ["[...1]"],
+#   ["{...[1]}"],
+#   ["def f(*a, b): 1; 1"],
+# ])
+def test_eval_mq_0_12_errors(query):
+  assert_eq(try: _run(query, None) catch: "err", "err")
+end
+
+# `as` after an assignment binds the whole statement, which passes the piped
+# value through, so the right-hand side is what gets stored.
+# @parametrize([
+#   ["5 | var a = 0 | a = 2 as b | [a, b]", [2, 5]],
+#   ["5 | var a = 1 | a += 2 as b | [a, b]", [3, 5]],
+#   ["5 | var a = [0] | a[0] = 2 as b | [a, b]", [[2], 5]],
+#   ["5 | var a = {k: 1} | a.k += 2 as b | [a, b]", [{k: 3}, 5]],
+#   ["5 | var a = 0 | a = do 2 end as b | [a, b]", [2, 5]],
+#   ["5 | var a = 0 | if (true): a = 2 as b | [a, b]", [2, 5]],
+#   ["5 | var a = 0 | a = (2 as b) | [a, b]", [5, 2]],
+#   ["5 | let a = 2 as b | [a, b]", [5, 2]],
+#   ["5 | (1 as x) as y | [x, y]", [1, 5]],
+#   ["5 | if (true): 1 as x as y | [x, y]", [1, 5]],
+# ])
+def test_eval_alias_binding(query, expected):
+  assert_eq(_run(query, None), expected)
+end
+
+# A standard-module directive passes the value through. `as` after `include`
+# binds it; the first `as` of an `import` only names the module.
+# @parametrize([
+#   ["import \"html\" as html | 1", 1],
+#   ["5 | include \"html\" as saved | saved", 5],
+#   ["5 | include \"html\" as saved | [saved, self]", [5, 5]],
+#   ["5 | import \"html\" as a as b | b", 5],
+# ])
+def test_eval_module_alias(query, expected):
+  assert_eq(_run(query, None), expected)
+end
+
+# @parametrize([
+#   ["5 | import \"html\" as s | s"],
+#   ["5 | import \"html\" as a as b | a"],
+#   ["5 | import \"html\" as a as b as c"],
+#   ["5 | include \"html\" as a as b"],
+#   ["5 | include \"html\" as"],
+# ])
+def test_eval_module_alias_errors(query):
+  assert_eq(try: _run(query, None) catch: "err", "err")
+end
+
+# `import` / `include` are expressions, and standard data-format module
+# functions can be called by module name or by the import's alias.
+# @parametrize([
+#   ["5 | [import \"html\" as x, 1]", [5, 1]],
+#   ["5 | let v = include \"html\" as x | [v, x]", [5, 5]],
+#   ["5 | let v = import \"html\" as x | v", 5],
+#   ["5 | if (true): include \"html\" else: 1", 5],
+#   ["5 | include \"html\" + 1", 6],
+#   ["import \"json\" | json::json_parse(\"[1]\")", [1]],
+#   ["import \"json\" as j | j::json_parse(\"[1]\")", [1]],
+#   ["import \"json\" as j | \"[1]\" | j::json_parse", [1]],
+#   ["import \"json\" as j | map([\"[1]\"], j::json_parse)", [[1]]],
+#   ["import \"json\" | {a: 1} | json::json_pointer_get(\"/a\")", 1],
+#   ["import \"csv\" | \"a\\n1\" | csv::csv_parse(true)", [{a: "1"}]],
+#   ["import \"toml\" as t | t::toml_parse(\"a = 1\")", {a: 1}],
+#   ["import \"yaml\" | yaml::yaml_parse(\"a: 1\")", {a: 1}],
+# ])
+def test_eval_standard_modules(query, expected):
+  assert_eq(_run(query, None), expected)
+end
+
+# Imports are resolved where they run: an include gives bare names, a later import
+# replaces only the names it shares, and a function used as a value keeps an
+# explicit None argument.
+# @parametrize([
+#   ["include \"json\" | json_parse(\"[1]\")", [1]],
+#   ["let v = include \"json\" | json_parse(\"[1]\")", [1]],
+#   ["include \"json\" | map([\"[1]\"], json_parse)", [[1]]],
+#   ["include \"json\" | \"[1]\" | json_parse", [1]],
+#   ["def f(): include \"json\" | json_parse(\"[1]\"); | f()", [1]],
+#   ["include \"json\" | def json_parse(x): 9; | json_parse(\"[1]\")", 9],
+#   ["def json_parse(x): 9; | include \"json\" | json_parse(\"[1]\")", 9],
+#   ["import \"json\" as j | def f(): import \"yaml\" as j; | j::json_parse(\"[1]\")", [1]],
+#   ["import \"json\" as j | def f(): import \"yaml\" as j; | f() | j::json_parse(\"[1]\")", [1]],
+#   ["import \"json\" as j | if (false): import \"yaml\" as j | j::json_parse(\"[1]\")", [1]],
+#   ["import \"json\" as j | if (true): import \"yaml\" as j | j::yaml_parse(\"a: 1\")", {a: 1}],
+#   ["import \"json\" as data | import \"yaml\" as data | [data::json_parse(\"[1]\"), data::yaml_parse(\"a: 1\")]", [[1], {a: 1}]],
+#   ["import \"json\" as d | import \"yaml\" as d | d::to_frontmatter({a: 1})", "---\na: 1\n---"],
+#   ["import \"yaml\" as d | import \"json\" as d | d::to_frontmatter({a: 1})", ";;;\n{\"a\": 1}\n;;;"],
+#   ["import \"yaml\" as json | json::to_frontmatter({a: 1})", "---\na: 1\n---"],
+#   ["import \"json\" as j | s\"${j::json_parse(\"[1]\")}\"", "[1]"],
+#   ["5 | [import \"json\" as j, j::json_parse(\"[1]\")]", [5, [1]]],
+#   ["module m: import \"json\" as j | def g(x): 1; end | j::json_parse(\"[1]\")", [1]],
+#   ["import \"json\" | let f = json::json_diff | f({a: 1}, None) == json::json_diff({a: 1}, None)", true],
+#   ["import \"json\" | let f = json::json_diff | f({a: 1}, None)", [{op: "replace", path: "", value: None}]],
+#   ["import \"json\" | let f = json::json_diff | {a: 2} | f({a: 1})", [{op: "replace", path: "/a", value: 1}]],
+#   ["import \"json\" | let f = json::merge3 | f(1, 1, None)", {value: None, conflicts: []}],
+#   ["import \"json\" | let f = json::merge3 | f(1, None, None)", {value: None, conflicts: []}],
+#   ["import \"json\" | let f = json::json_pointer_set | f({a: 1}, \"/a\", None)", {a: None}],
+#   ["import \"json\" | let f = json::json_pointer_set | {a: 1} | f(\"/a\", None)", {a: None}],
+#   ["import \"json\" | let f = json::json_stringify | f([1])", "[1]"],
+#   ["let b = \"x\" | let f = split | \"a,b\" | f(\",\")", ["a", "b"]],
+# ])
+def test_eval_import_scope(query, expected):
+  assert_eq(_run(query, None), expected)
+end
+
+# @parametrize([
+#   ["json_parse(\"[1]\")"],
+#   ["json::json_parse(\"[1]\")"],
+#   ["import \"json\" | json_parse(\"[1]\")"],
+#   ["include \"json\" | json::json_parse(\"[1]\")"],
+#   ["import \"json\" as j | json::json_parse(\"[1]\")"],
+#   ["if (false): import \"json\" as j else: 1 | j::json_parse(\"[1]\")"],
+#   ["def f(): include \"json\"; | f() | json_parse(\"[1]\")"],
+#   ["import \"json\" as j | j::yaml_parse(\"a: 1\")"],
+# ])
+def test_eval_import_scope_errors(query):
+  assert_eq(try: _run(query, None) catch: "err", "err")
+end
+
+# @parametrize([
+#   ["1 as x as y"],
+#   ["(1 as x as y)"],
+#   ["len([1]) as x as y"],
+#   ["let a = 2 as b as c"],
+#   ["var a = 0 | a = 2 as b as c"],
+#   ["do 1 end as x as y"],
+#   ["foreach (i, [1]): i end as x as y"],
+# ])
+def test_eval_alias_errors(query):
+  assert_eq(try: _run(query, None) catch: "err", "err")
 end

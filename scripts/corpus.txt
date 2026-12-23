@@ -118,3 +118,116 @@ stream_range(1, 10) | take(3) | collect()
 to_coroutine([1,2,3,4]) | skip(2) | collect()
 to_coroutine([1,2,3,4]) | take_while(fn(x): x < 3 end) | collect()
 to_coroutine([1,2,3,4]) | skip_while(fn(x): x < 3 end) | collect()
+[1 | add(2), 3]
+{a: 1 | add(2), b: 2}
+let d = {a: {b: 1}} | d.a.b
+{a: 1} | self.a
+let d = {"a b": 1} | d."a b"
+{"a b": 1} | ."a b"
+let d = {a: [1, 2]} | d.a[1]
+let d = {a: fn(x): x + 1;} | d.a(1)
+let d = {name: 1, lang: 2} | [d.name, d.lang]
+var d = {a: 1} | d.a = 3 | d
+var d = {a: {b: 1}} | d.a.b += 3 | d
+let h = to_h("a", 2) | h.depth
+def f(k): fn(x): x + k; end f(1)(2)
+let d = {f: fn(x): x;} | get(d, "f")(7)
+def f(a, *r): r; f(1, 2, 3)
+def f(a, *r): [a, r]; 1 | f()
+let s = fn(*a): a; | s(1)
+def f(a, b = 2, *r): [a, b, r]; f(1)
+[...[1, 2], 3]
+let a = {x: 1} | {...a, y: 2}
+let a = [1] | [...a, ...a]
+[...1]
+{...[1]}
+s"$$${1}"
+b"abc"
+b"a\x00\n"
+[1e3, 1.5e-2, 2E+1]
+5 | 1 as x | [self, x]
+def f(): 2 as y | y; f()
+let in = 1 | in
+in([1, 2], 2)
+concat([[1, [2]], [3], 4])
+[is_finite(1), is_infinite(infinite()), is_function(1), is_function(len)]
+let f = complement(is_none) | f(1)
+let f = comp(fn(x): x + 1;, fn(x): x * 2;) | f(3)
+let f = juxt(first, last) | f([1, 2, 3])
+let f = partial(fn(a, b, c): [a, b, c];, 1) | f(2, 3)
+join_by([{id: 2, name: "bob"}], [{uid: 2, age: 30}], "id", "uid")
+join_by([{id: 1}, {id: 2}], [{uid: 2}], "id", "uid", "anti")
+structural_diff("# Install\n", "# Installation\n") | map(fn(e): e["kind"];)
+to_mdast("# Hi") | self["children"][0]["type"]
+import "html" as html | 1
+5 | include "html" as saved | saved
+5 | include "html" as saved | [saved, self]
+5 | import "html" as s | s
+5 | import "html" as a as b | b
+5 | import "html" as a as b | a
+5 | import "html" as a as b as c
+5 | include "html" as a as b
+5 | [import "html" as x, 1]
+5 | let v = include "html" as x | [v, x]
+5 | let v = import "html" as x | v
+5 | if (true): include "html" else: 1
+5 | include "html" + 1
+import "json" | json::json_parse("[1]")
+import "json" as j | j::json_parse("[1]")
+import "json" as j | "[1]" | j::json_parse
+import "json" as j | map(["[1]"], j::json_parse)
+import "csv" | "a\n1" | csv::csv_parse(true)
+import "toml" as t | t::toml_parse("a = 1")
+import "yaml" | yaml::yaml_parse("a: 1")
+import "json" | {a: [1]} | json::json_stringify()
+import "toon" | toon::toon_stringify({a: 1})
+import "cbor" | cbor::cbor_parse(cbor::cbor_stringify([1, 2]))
+import "yaml" | yaml::yaml_stringify({a: 1})
+import "xml" | "<a x='1'>t</a>" | xml::xml_parse | xml::xml_stringify
+import "json" | json::json_try_parse("[1]")
+import "toml" | toml::toml_try_parse("a = 1")
+import "toon" | toon::toon_parse("a: 1")
+import "csv" | "a|1" | csv::psv_parse(false)
+import "csv" | csv::csv_parse_with_delimiter("a;1", ";", false)
+import "json" | {a: 1} | json::json_pointer_get("/a")
+import "json" | json::json_diff({a: 1}, {a: 2})
+import "json" | {a: 1} | json::json_pointer_set("/a", 2)
+import "xml" | "<a x='1'>t</a>" | xml::xml_parse | xml::xml_text
+import "csv" | [{a: 1}] | csv::csv_stringify(",")
+import "toml" | toml::toml_stringify({a: 1})
+import "json" as j | map(["[1]", "[2]"], j::json_parse)
+include "json" | json_parse("[1]")
+let v = include "json" | json_parse("[1]")
+include "json" | map(["[1]"], json_parse)
+include "json" | "[1]" | json_parse
+def f(): include "json" | json_parse("[1]"); | f()
+include "json" | def json_parse(x): 9; | json_parse("[1]")
+def json_parse(x): 9; | include "json" | json_parse("[1]")
+import "json" as j | def f(): import "yaml" as j; | j::json_parse("[1]")
+import "json" as j | def f(): import "yaml" as j; | f() | j::json_parse("[1]")
+import "json" as j | if (false): import "yaml" as j | j::json_parse("[1]")
+import "json" as j | if (true): import "yaml" as j | j::yaml_parse("a: 1")
+import "json" as data | import "yaml" as data | [data::json_parse("[1]"), data::yaml_parse("a: 1")]
+import "json" as d | import "yaml" as d | d::to_frontmatter({a: 1})
+import "yaml" as d | import "json" as d | d::to_frontmatter({a: 1})
+import "yaml" as json | json::to_frontmatter({a: 1})
+import "json" as j | s"${j::json_parse("[1]")}"
+5 | [import "json" as j, j::json_parse("[1]")]
+module m: import "json" as j | def g(x): 1; end | j::json_parse("[1]")
+import "json" | let f = json::json_diff | f({a: 1}, None) == json::json_diff({a: 1}, None)
+import "json" | let f = json::json_diff | f({a: 1}, None)
+import "json" | let f = json::json_diff | {a: 2} | f({a: 1})
+import "json" | let f = json::merge3 | f(1, 1, None)
+import "json" | let f = json::merge3 | f(1, None, None)
+import "json" | let f = json::json_pointer_set | f({a: 1}, "/a", None)
+import "json" | let f = json::json_pointer_set | {a: 1} | f("/a", None)
+import "json" | let f = json::json_stringify | f([1])
+let b = "x" | let f = split | "a,b" | f(",")
+json_parse("[1]")
+json::json_parse("[1]")
+import "json" | json_parse("[1]")
+include "json" | json::json_parse("[1]")
+import "json" as j | json::json_parse("[1]")
+if (false): import "json" as j else: 1 | j::json_parse("[1]")
+def f(): include "json"; | f() | json_parse("[1]")
+import "json" as j | j::yaml_parse("a: 1")

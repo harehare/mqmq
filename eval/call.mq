@@ -1,0 +1,246 @@
+# mqmq/eval/call.mq
+# Calling mqmq function values, which are
+# {kind: "fn", name, params, body, env, code, dflt, req, rest}: `code` and `dflt` are
+# the compiled body and parameter defaults, `req` the number of parameters
+# without a default and `rest` whether the last one is `*name`. A built-in used
+# as a value has `rest` set and, instead of `code`, `native`: a
+# `fn(a0, a1, a2, n, value)` taking up to three arguments and their count.
+
+import "eval/ops" as ops
+|
+
+# Run a user function's body / the default expression of its i-th parameter.
+# Both are compiled when the function value is created.
+def _call_body(fn_val, value, env):
+  let run = fn_val[:code]
+  | run(value, env)
+end
+
+def _call_default(fn_val, i, value, env):
+  let run = fn_val[:dflt][i]
+  | run(value, env)
+end
+
+# Call a user-defined function (def or fn closure) with a list of arg values.
+# Params are {name, default} pairs; a missing trailing arg falls back to its
+# default expression (evaluated in the call env built up so far, so later
+# defaults may reference earlier params) or None if there is no default.
+# Number of parameters without a default, counted once when the function is
+# compiled. A call with exactly one argument fewer gets the piped value as its
+# first argument, as in `10 | f()` for `def f(x): ...`.
+def _required_params(params):
+  len(filter(params, fn(p): p[:default] == None && p[:rest] != true end))
+end
+
+def _call_user_fn(fn_val, supplied_args, value, env):
+  if (fn_val[:rest] == true): _call_variadic(fn_val, supplied_args, value, env)
+  else: _call_fixed(fn_val, supplied_args, value, env)
+end
+
+# A function whose last parameter is `*name` collects the arguments past the
+# others into an array.
+def _call_variadic(fn_val, supplied_args, value, env):
+  if (fn_val[:native] != None) do
+      let n = len(supplied_args)
+      | fn_val[:native](if (n > 0): supplied_args[0] else: value, supplied_args[1], supplied_args[2], n, value)
+    end
+  else: _call_rest(fn_val, supplied_args, value, env)
+end
+
+def _call_rest(fn_val, supplied_args, value, env):
+  let params = fn_val[:params]
+  | let fixed = len(params) - 1
+  | let req = fn_val[:req]
+  | let args = if (len(supplied_args) + 1 == req): [value] + supplied_args else: supplied_args
+  | if (len(args) < req):
+      error("Invalid number of arguments in \"" + (if (fn_val[:name] == None): "" else: fn_val[:name]) +
+        "\", expected at least " + to_string(req) + ", got " + to_string(len(args)))
+    else do
+      var call_env = if (fn_val[:name] == None): fn_val[:env] else: set(fn_val[:env], fn_val[:name], fn_val)
+      | var i = 0
+      | while (i < fixed):
+          let arg_val = if (i < len(args)): args[i] else: _call_default(fn_val, i, value, call_env)
+          | call_env = set(call_env, params[i][:name], arg_val)
+          | i += 1
+        end
+      | let others = if (len(args) > fixed): args[fixed:len(args)] else: []
+      | _call_body(fn_val, value, set(call_env, params[fixed][:name], others))
+    end
+end
+
+def _call_fixed(fn_val, supplied_args, value, env):
+  let params = fn_val[:params]
+  | let count = len(params)
+  | let args_vals = if (len(supplied_args) < count && fn_val[:req] == len(supplied_args) + 1): [value] + supplied_args
+    else: supplied_args
+  | let arg_count = len(args_vals)
+  | if (arg_count > count || (fn_val[:req] != None && arg_count < fn_val[:req])):
+      error("Invalid number of arguments in \"" + (if (fn_val[:name] == None): "" else: fn_val[:name]) +
+        "\", expected " + to_string(count) + ", got " + to_string(arg_count))
+  | if (count >= 8 && (arg_count >= count || (arg_count >= 64 && len(fn_val[:env]) >= 128))) do
+        # Supplied arguments form a prefix, so bind them in one pass. Missing
+        # arguments still use sequential set() calls: each default expression
+        # can read the bindings made by earlier defaults.
+        let supplied = if (arg_count < count): arg_count else: count
+        | let self_entry = if (fn_val[:name] == None): [] else: [[fn_val[:name], fn_val]]
+        | let bindings = foreach (i, range(0, supplied - 1)):
+            [params[i][:name], args_vals[i]]
+          end
+        | var call_env = dict(entries(fn_val[:env]) + self_entry + bindings)
+        | var i = supplied
+        | while (i < count):
+            let p = params[i]
+            | let arg_val = if (p[:default] != None): _call_default(fn_val, i, value, call_env)
+              else: None
+            | call_env = set(call_env, p[:name], arg_val)
+            | i += 1
+          end
+        | _call_body(fn_val, value, call_env)
+      end
+    else do
+        var call_env = fn_val[:env]
+        | if (fn_val[:name] != None):
+            call_env = set(call_env, fn_val[:name], fn_val)
+        | var i = 0
+        | while (i < count):
+            let p = params[i]
+            | let arg_val = if (i < arg_count): args_vals[i]
+              elif (p[:default] != None): _call_default(fn_val, i, value, call_env)
+              else: None
+            | call_env = set(call_env, p[:name], arg_val)
+            | i += 1
+          end
+        | _call_body(fn_val, value, call_env)
+      end
+end
+
+# Call a user function with one already-evaluated argument. A one-parameter
+# function needs neither an argument array nor the general binding loop. The
+# recursive name binding precedes the parameter so a parameter can shadow it.
+def _call_user_fn1(fn_val, arg, value, env):
+  let params = fn_val[:params]
+  | if (len(params) == 1 && fn_val[:rest] != true) do
+        let fn_name = fn_val[:name]
+        | let base_env = if (fn_name == None): fn_val[:env]
+          else: set(fn_val[:env], fn_name, fn_val)
+        | let run = fn_val[:code]
+        | let call_env = set(base_env, params[0][:name], arg)
+        | run(value, call_env)
+      end
+    else:
+      _call_user_fn(fn_val, [arg], value, env)
+end
+
+# ── apply a closure (fn node) to arguments ───────────────────────────────────
+
+# Apply a single-arg fn closure to one argument.
+def _apply1(fn_val, arg, env):
+  if (fn_val[:native] != None): fn_val[:native](arg, None, None, 1, arg)
+  elif (fn_val[:rest] == true): _call_variadic(fn_val, [arg], arg, env)
+  else do
+    let p = if (len(fn_val[:params]) == 0): "_" else: fn_val[:params][0][:name]
+    | let call_env = set(fn_val[:env], p, arg)
+    | _call_body(fn_val, arg, call_env)
+  end
+end
+
+# Left-fold arr with fn(acc, item), starting from init. (Backs `fold`; done by
+# hand with a while loop.)
+def _fold(arr, init, fn_val, env):
+  if (has(fn_val, "kind") && fn_val[:kind] == "fn" && fn_val[:rest] != true && len(arr) > 0) do
+      let params = fn_val[:params]
+      | let p1 = if (len(params) > 0): params[0][:name] else: "_"
+      | let p2 = if (len(params) > 1): params[1][:name] else: "_"
+      | let closure_env = fn_val[:env]
+      | let body = fn_val[:code]
+      | var acc = init
+      | var i = 0
+      | let n = len(arr)
+      | while (i < n):
+          let item = arr[i]
+          | acc = body(acc, set(set(closure_env, p1, acc), p2, item))
+          | i += 1
+        end
+      | acc
+    end
+  else do
+      var acc = init
+      | var i = 0
+      | let n = len(arr)
+      | while (i < n):
+          acc = _apply2(fn_val, acc, arr[i], env)
+          | i += 1
+        end
+      | acc
+    end
+end
+
+# Apply a two-arg fn closure.
+def _apply2(fn_val, a1, a2, env):
+  if (fn_val[:rest] == true): _call_variadic(fn_val, [a1, a2], a1, env)
+  else do
+    let params = fn_val[:params]
+    | let p1 = if (len(params) > 0): params[0][:name] else: "_"
+    | let p2 = if (len(params) > 1): params[1][:name] else: "_"
+    | let call_env = set(set(fn_val[:env], p1, a1), p2, a2)
+    | _call_body(fn_val, a1, call_env)
+  end
+end
+
+# `map(items, f)` for a function value `f`. A body of the form `item OP
+# <number>` reads only its parameter, so it needs no per-item environment.
+def _builtin_map(items, f, env):
+  if (has(f, "kind") && f[:kind] == "fn" && f[:rest] != true && len(items) > 0) do
+      let p = if (len(f[:params]) == 0): "_" else: f[:params][0][:name]
+      | let body = f[:body]
+      | if (ops::_is_item_literal_bin(body, p)) do
+            let op = body[:op]
+            | let right = body[:right][:val]
+            | map(items, fn(item): ops::_eval_bin(op, item, right) end)
+          end
+        else do
+            let closure_env = f[:env]
+            | let run = f[:code]
+            | map(items, fn(item): run(item, set(closure_env, p, item)) end)
+          end
+    end
+  else:
+    map(items, fn(item): _apply1(f, item, env) end)
+end
+
+def _builtin_filter(items, f, env):
+  if (has(f, "kind") && f[:kind] == "fn" && f[:rest] != true && len(items) > 0) do
+      let p = if (len(f[:params]) == 0): "_" else: f[:params][0][:name]
+      | let body = f[:body]
+      | if (ops::_is_item_literal_bin(body, p)) do
+            let op = body[:op]
+            | let right = body[:right][:val]
+            | filter(items, fn(item): ops::_eval_bin(op, item, right) end)
+          end
+        else do
+            let closure_env = f[:env]
+            | let run = f[:code]
+            | filter(items, fn(item): run(item, set(closure_env, p, item)) end)
+          end
+    end
+  else:
+    filter(items, fn(item): _apply1(f, item, env) end)
+end
+
+# An mqmq function value passed as an argument is wrapped by _hf so the host can
+# call it.
+
+# A host function standing in for an mqmq function value (anything else is
+# passed through). A user function takes as many arguments as it declares; a
+# built-in used as a value, or a function with a `*rest` parameter, takes
+# `hint`, the number the host calls it with.
+def _hf(f, env, hint):
+  if (is_dict(f) && has(f, "kind") && f[:kind] == "fn") do
+      let builtin = has(f, "body") && is_dict(f[:body]) && f[:body][:kind] == "builtin"
+      | let k = if (builtin || f[:rest] == true): hint else: len(f[:params])
+      | if (k >= 3): fn(a, b, c): _call_user_fn(f, [a, b, c], None, env) end
+        elif (k == 2): fn(a, b): _apply2(f, a, b, env) end
+        else: fn(a): _apply1(f, a, env) end
+    end
+  else: f
+end

@@ -1,0 +1,785 @@
+# mqmq/eval/builtins.mq
+# Built-in functions. _builtin_lookup(name) returns every built-in as
+# `fn(a0, a1, a2, n, value, env)`: the first three argument values (a0 is the
+# current value when there are no arguments, a1 and a2 are None when missing),
+# the argument count, and the call's value and env. A call site looks its
+# built-in up once, when it is compiled.
+#
+# To add a built-in that just forwards to the host, put it in the table that
+# matches how it takes arguments. Only one that calls back into the interpreter
+# or treats its arguments specially needs a branch in _special_builtin.
+# Functions that reach outside the query (files, network, processes, standard
+# input, exit) are deliberately absent.
+#
+# The tables hold the host functions themselves, which a .mqc file can store; a
+# table of `fn` closures cannot be stored. A built-in that this mq lacks (older
+# versions, or builds without a feature) is None instead of failing to load the
+# module, and is then reported as an unknown function when called.
+
+import "yaml"
+| import "html"
+| import "json"
+| import "toml"
+| import "xml"
+| import "csv"
+| import "toon"
+| import "cbor"
+| import "eval/call" as call
+|
+
+# ── helpers that the tables refer to ─────────────────────────────────────────
+
+# ── Markdown filters ────────────────────────────────────────────────────
+
+# Make a wikilink from a scalar, or from every item in an array.  This returns
+# ordinary Markdown text rather than a parsed node because mq's native runtime
+# has a wikilink selector but no corresponding node constructor.
+def _wikilink(value):
+  if (is_array(value)):
+    map(value, fn(item): _wikilink(item) end)
+  else:
+    "[[" + to_string(value) + "]]"
+end
+
+# Serialize a value as one YAML property.  Collections are indented beneath
+# the property key; scalar values stay on the same line.  `yaml_stringify` is
+# delegated to mq's standard yaml module, rather than reimplemented here.
+def _yaml_property(value, key):
+  let yaml = yaml::yaml_stringify(value)
+  | if (is_array(value) || is_dict(value)):
+      key + ":\n" + indent(yaml, "  ")
+    else:
+      key + ": " + yaml
+end
+
+# ── host functions, by how they take arguments ───────────────────────────────
+
+# No arguments.
+let _DIRECT0 = {
+  "all_symbols": try: (all_symbols) catch: None, "infinite": try: (infinite) catch: None,
+  "nan": try: (nan) catch: None, "now": try: (now) catch: None,
+  "to_break": try: (to_break) catch: None, "to_hr": try: (to_hr) catch: None,
+  "uuid": try: (uuid) catch: None, "uuid_v4": try: (uuid_v4) catch: None,
+  "uuid_v7": try: (uuid_v7) catch: None
+}
+|
+# Exactly one.
+let _DIRECT1 = {
+  "to_mdast": try: (to_mdast) catch: None,
+  "bit_length": try: (bit_length) catch: None, "abs": try: (abs) catch: None,
+  "acos": try: (acos) catch: None, "ascii_downcase": try: (ascii_downcase) catch: None,
+  "ascii_upcase": try: (ascii_upcase) catch: None, "asin": try: (asin) catch: None,
+  "atan": try: (atan) catch: None, "base64": try: (base64) catch: None,
+  "base64d": try: (base64d) catch: None, "base64d_bytes": try: (base64d_bytes) catch: None,
+  "base64url": try: (base64url) catch: None, "base64urld": try: (base64urld) catch: None,
+  "base64urld_bytes": try: (base64urld_bytes) catch: None, "basename": try: (basename) catch: None,
+  "bnot": try: (bnot) catch: None, "casefold": try: (casefold) catch: None,
+  "cbrt": try: (cbrt) catch: None, "ceil": try: (ceil) catch: None,
+  "close": try: (close) catch: None, "compact": try: (compact) catch: None,
+  "cos": try: (cos) catch: None, "cosh": try: (cosh) catch: None,
+  "dirname": try: (dirname) catch: None, "downcase": try: (downcase) catch: None,
+  "entries": try: (entries) catch: None, "error": try: (error) catch: None,
+  "exp": try: (exp) catch: None, "explode": try: (explode) catch: None,
+  "extname": try: (extname) catch: None, "extract_urls": try: (extract_urls) catch: None,
+  "flatten": try: (flatten) catch: None, "floor": try: (floor) catch: None,
+  "from_date": try: (from_date) catch: None, "from_hex": try: (from_hex) catch: None,
+  "from_html": try: (from_html) catch: None, "get_location": try: (get_location) catch: None,
+  "get_title": try: (get_title) catch: None, "get_url": try: (get_url) catch: None,
+  "gmtime": try: (gmtime) catch: None, "grapheme_len": try: (grapheme_len) catch: None,
+  "graphemes": try: (graphemes) catch: None, "hexdump": try: (hexdump) catch: None,
+  "html_escape": try: (html_escape) catch: None, "html_unescape": try: (html_unescape) catch: None,
+  "implode": try: (implode) catch: None, "intern": try: (intern) catch: None,
+  "is_nan": try: (is_nan) catch: None, "keys": try: (keys) catch: None,
+  "len": try: (len) catch: None, "ln": try: (ln) catch: None,
+  "localtime": try: (localtime) catch: None, "log10": try: (log10) catch: None,
+  "log2": try: (log2) catch: None, "ltrim": try: (ltrim) catch: None, "md5": try: (md5) catch: None,
+  "mktime": try: (mktime) catch: None, "negate": try: (negate) catch: None,
+  "next": try: (next) catch: None, "not": try: (not) catch: None, "print": try: (print) catch: None,
+  "regex_escape": try: (regex_escape) catch: None, "reverse": try: (reverse) catch: None,
+  "round": try: (round) catch: None, "rtrim": try: (rtrim) catch: None,
+  "sanitize_html": try: (sanitize_html) catch: None, "sha256": try: (sha256) catch: None,
+  "sha512": try: (sha512) catch: None, "sin": try: (sin) catch: None,
+  "sinh": try: (sinh) catch: None, "sort": try: (sort) catch: None, "sqrt": try: (sqrt) catch: None,
+  "stderr": try: (stderr) catch: None, "stem": try: (stem) catch: None,
+  "strip_tags": try: (strip_tags) catch: None, "tan": try: (tan) catch: None,
+  "tanh": try: (tanh) catch: None, "to_array": try: (to_array) catch: None,
+  "to_blockquote": try: (to_blockquote) catch: None, "to_boolean": try: (to_boolean) catch: None,
+  "to_bytes": try: (to_bytes) catch: None, "to_code_inline": try: (to_code_inline) catch: None,
+  "to_delete": try: (to_delete) catch: None, "to_em": try: (to_em) catch: None,
+  "to_footnote_ref": try: (to_footnote_ref) catch: None, "to_hex": try: (to_hex) catch: None,
+  "to_html": try: (to_html) catch: None, "to_markdown": try: (to_markdown) catch: None,
+  "to_markdown_string": try: (to_markdown_string) catch: None,
+  "to_math": try: (to_math) catch: None, "to_math_inline": try: (to_math_inline) catch: None,
+  "to_md_fragment": try: (to_md_fragment) catch: None, "to_md_html": try: (to_md_html) catch: None,
+  "to_md_name": try: (to_md_name) catch: None,
+  "to_md_table_align": try: (to_md_table_align) catch: None,
+  "to_md_table_row": try: (to_md_table_row) catch: None,
+  "to_md_text": try: (to_md_text) catch: None, "to_mdx": try: (to_mdx) catch: None,
+  "to_number": try: (to_number) catch: None, "to_string": try: (to_string) catch: None,
+  "to_strong": try: (to_strong) catch: None, "to_text": try: (to_text) catch: None,
+  "trim": try: (trim) catch: None, "trunc": try: (trunc) catch: None,
+  "type": try: (type) catch: None, "upcase": try: (upcase) catch: None,
+  "url_decode": try: (url_decode) catch: None, "url_encode": try: (url_encode) catch: None,
+  "utf8": try: (utf8) catch: None, "utf8bytelen": try: (utf8bytelen) catch: None,
+  "values": try: (values) catch: None, "is_array": try: (is_array) catch: None,
+  "is_dict": try: (is_dict) catch: None, "is_string": try: (is_string) catch: None,
+  "is_number": try: (is_number) catch: None, "is_bool": try: (is_bool) catch: None,
+  "is_coroutine": try: (is_coroutine) catch: None, "upper": try: (upcase) catch: None,
+  "lower": try: (downcase) catch: None, "log": try: (ln) catch: None,
+  "blockquote": try: (to_blockquote) catch: None, "bold": try: (to_strong) catch: None,
+  "italic": try: (to_em) catch: None, "strike": try: (to_delete) catch: None,
+  "code_inline": try: (to_code_inline) catch: None, "chars": try: (chars) catch: None,
+  "is_bytes": try: (is_bytes) catch: None, "is_markdown": try: (is_markdown) catch: None
+}
+|
+# Exactly two.
+let _DIRECT2 = {
+  "attr": try: (attr) catch: None, "del": try: (del) catch: None,
+  "ends_with": try: (ends_with) catch: None, "pow": try: (pow) catch: None,
+  "regex_match": try: (regex_match) catch: None, "split": try: (split) catch: None,
+  "starts_with": try: (starts_with) catch: None, "to_code": try: (to_code) catch: None,
+  "to_h": try: (to_h) catch: None, "to_md_list": try: (to_md_list) catch: None,
+  "get": try: (get) catch: None, "contains": try: (contains) catch: None
+}
+|
+# Exactly three.
+let _DIRECT3 = {
+  "gsub": try: (gsub) catch: None, "replace": try: (replace) catch: None,
+  "set": try: (set) catch: None, "set_attr": try: (set_attr) catch: None
+}
+|
+# One or two.
+let _DIRECT_N2 = {
+  "hmac_sha256": try: (hmac_sha256) catch: None, "hmac_sha512": try: (hmac_sha512) catch: None,
+  "regex_match_info": try: (regex_match_info) catch: None, "hash": try: (hash) catch: None,
+  "add": try: (add) catch: None, "and": try: (and) catch: None, "atan2": try: (atan2) catch: None,
+  "band": try: (band) catch: None, "bor": try: (bor) catch: None,
+  "capture": try: (capture) catch: None, "coalesce": try: (coalesce) catch: None,
+  "convert": try: (convert) catch: None, "date_relative": try: (date_relative) catch: None,
+  "decode": try: (decode) catch: None, "div": try: (div) catch: None,
+  "encode": try: (encode) catch: None, "glob_match": try: (glob_match) catch: None,
+  "has": try: (has) catch: None, "hypot": try: (hypot) catch: None,
+  "index": try: (index) catch: None, "indices": try: (indices) catch: None,
+  "is_not_regex_match": try: (is_not_regex_match) catch: None,
+  "is_regex_match": try: (is_regex_match) catch: None,
+  "markdown_escape": try: (markdown_escape) catch: None, "mod": try: (mod) catch: None,
+  "mul": try: (mul) catch: None, "or": try: (or) catch: None, "pack": try: (pack) catch: None,
+  "path_join": try: (path_join) catch: None, "repeat": try: (repeat) catch: None,
+  "rindex": try: (rindex) catch: None, "scan": try: (scan) catch: None,
+  "set_check": try: (set_check) catch: None, "set_children": try: (set_children) catch: None,
+  "set_code_block_lang": try: (set_code_block_lang) catch: None,
+  "set_list_ordered": try: (set_list_ordered) catch: None, "set_ref": try: (set_ref) catch: None,
+  "shift_left": try: (shift_left) catch: None, "shift_right": try: (shift_right) catch: None,
+  "shuffle": try: (shuffle) catch: None, "split_records": try: (split_records) catch: None,
+  "strftime": try: (strftime) catch: None, "strptime": try: (strptime) catch: None,
+  "sub": try: (sub) catch: None, "to_footnote": try: (to_footnote) catch: None,
+  "token_count": try: (token_count) catch: None,
+  "unicode_normalize": try: (unicode_normalize) catch: None, "unpack": try: (unpack) catch: None,
+  "update": try: (update) catch: None, "word_wrap": try: (word_wrap) catch: None,
+  "xor": try: (xor) catch: None
+}
+|
+# One to three: as many as were given.
+let _BY_COUNT = {
+  "date_add": try: (date_add) catch: None, "date_diff": try: (date_diff) catch: None,
+  "insert": try: (insert) catch: None, "rand_int": try: (rand_int) catch: None,
+  "random_string": try: (random_string) catch: None, "sample": try: (sample) catch: None,
+  "slice": try: (slice) catch: None, "to_callout": try: (to_callout) catch: None,
+  "to_definition": try: (to_definition) catch: None, "to_image": try: (to_image) catch: None,
+  "to_link": try: (to_link) catch: None, "to_md_table_cell": try: (to_md_table_cell) catch: None,
+  "token_compress": try: (token_compress) catch: None, "truncate": try: (truncate) catch: None
+}
+|
+# Built-ins whose first argument is the receiver: called with one argument fewer
+# than this, as in `xs | map(f)`, the call's value is filled in as the first
+# one. Built-ins with optional arguments or their own handling of a missing
+# receiver (`take`, `join`, `head`, `to_h`, `to_code`, ...) are not listed.
+let _RECEIVER_ARITY = {
+  "map": 2, "filter": 2, "flat_map": 2, "sort_by": 2, "group_by": 2, "each": 2, "any": 2, "all": 2,
+  "split": 2, "contains": 2, "starts_with": 2, "ends_with": 2, "regex_match": 2, "get": 2, "del": 2,
+  "push": 2, "attr": 2, "zip": 2, "select": 2, "fold": 3, "replace": 3, "gsub": 3, "set": 3,
+  "set_attr": 3, "hmac_sha256": 2, "hmac_sha512": 2, "regex_match_info": 2, "accumulate": 3,
+  "add": 2, "and": 2, "atan2": 2, "band": 2, "between": 3, "bor": 2, "bsearch": 2, "capture": 2,
+  "center": 2, "chunk_by": 2, "chunks": 2, "clamp": 3, "coalesce": 2, "compact_map": 2,
+  "convert": 2, "count_by": 2, "count_substr": 2, "date_add": 3, "date_diff": 3, "date_relative": 2,
+  "decode": 2, "del_path": 2, "del_paths": 2, "difference": 2, "div": 2, "encode": 2, "eq": 2,
+  "fill": 2, "find": 2, "find_index": 2, "fold_while": 3, "frequencies_by": 2, "gcd": 2,
+  "get_or": 3, "get_path": 2, "glob_match": 2, "gt": 2, "gte": 2, "has": 2, "hypot": 2, "indent": 2,
+  "index": 2, "index_by": 2, "indices": 2, "insert": 3, "interleave": 2, "interpose": 2,
+  "intersection": 2, "is_h_level": 2, "is_not_regex_match": 2, "is_regex_match": 2, "lcm": 2,
+  "lpad": 2, "lt": 2, "lte": 2, "ltrimstr": 2, "map_values": 2, "map_while": 2,
+  "markdown_escape": 2, "max_by": 2, "merge_with": 3, "min_by": 2, "mod": 2, "mul": 2, "ne": 2,
+  "ngram": 2, "normalize_newlines": 2, "omit": 2, "or": 2, "pack": 2, "partition": 2,
+  "path_join": 2, "percentile": 2, "pick": 2, "pluck": 2, "rand_int": 2, "random_string": 2,
+  "redact": 2, "regex_replace": 3, "reject": 2, "remove_chars": 2, "repeat": 2, "replace_prose": 3,
+  "rindex": 2, "rpad": 2, "rsplit_once": 2, "rtrimstr": 2, "sample": 2, "scan": 2, "set_check": 2,
+  "set_children": 2, "set_code_block_lang": 2, "set_list_ordered": 2, "set_path": 3, "set_ref": 2,
+  "shift_left": 2, "shift_right": 2, "slice": 3, "split_once": 2, "split_records": 2, "stats_by": 3,
+  "strftime": 2, "strptime": 2, "sub": 2, "sum_by": 2, "tap": 2, "to_callout": 3,
+  "to_definition": 3, "to_footnote": 2, "to_image": 3, "to_link": 3, "to_md_table_cell": 3,
+  "to_number_or": 2, "token_compress": 2, "top_by": 3, "translate": 3, "truncate": 3,
+  "unicode_normalize": 2, "union": 2, "unique_by": 2, "unpack": 2, "update": 2, "update_path": 3,
+  "walk": 2, "with_entries": 2, "word_wrap": 2, "xor": 2, "zfill": 2, "in": 2,
+  "structural_diff": 2
+}
+|
+# ── built-ins with their own handling ────────────────────────────────────────
+
+# ── built-ins that take any number of arguments ──────────────────────────────
+
+# A function value implemented by `code`, a `fn(value, call_env)`.
+def _native_fn(params, rest, code):
+  {kind: "fn", params: params, body: {kind: "builtin"}, env: {}, code: code,
+    dflt: map(params, fn(p): None end), req: if (rest): len(params) - 1 else: len(params), rest: rest}
+end
+
+def _apply_values(f, args, value, env):
+  if (is_dict(f) && f[:kind] == "fn"): call::_call_user_fn(f, args, value, env)
+  else: error("Value is not callable")
+end
+
+def _complement(f, env):
+  _native_fn([{name: "x", default: None}], false, fn(value, call_env):
+    !_apply_values(f, [call_env["x"]], value, env)
+  end)
+end
+
+# `comp(f, g, h)(x)` is `f(g(h(x)))`.
+def _comp_fns(fns, value, env):
+  _native_fn([{name: "x", default: None}], false, fn(v, call_env):
+    var acc = call_env["x"]
+    | foreach (f, reverse(fns)):
+        acc = _apply_values(f, [acc], v, env)
+      end
+    | acc
+  end)
+end
+
+# `juxt(f, g)(x)` is `[f(x), g(x)]`.
+def _juxt(fns, value, env):
+  _native_fn([{name: "x", default: None}], false, fn(v, call_env):
+    let x = call_env["x"]
+    | foreach (f, fns): _apply_values(f, [x], v, env) end
+  end)
+end
+
+# `partial(f, a)(b)` is `f(a, b)`.
+def _partial(args, value, env):
+  let f = args[0]
+  | let bound = args[1:len(args)]
+  | _native_fn([{name: "others", default: None, rest: true}], true, fn(v, call_env):
+      _apply_values(f, bound + call_env["others"], v, env)
+    end)
+end
+
+# With three arguments the left array is the piped value.
+def _join_by(args, value, env):
+  if (len(args) == 3): join_by(value, args[0], args[1], args[2])
+  elif (len(args) == 4): join_by(args[0], args[1], args[2], args[3])
+  else: join_by(args[0], args[1], args[2], args[3], args[4])
+end
+
+# `stats_by` and `top_by` with their optional fourth argument. Shorter calls
+# take the usual three-argument path.
+def _stats_by(args, value, env):
+  stats_by(args[0], call::_hf(args[1], env, 1), call::_hf(args[2], env, 1), args[3])
+end
+
+def _top_by(args, value, env):
+  top_by(args[0], call::_hf(args[1], env, 1), args[2], call::_hf(args[3], env, 1))
+end
+
+# The implementation of a built-in that needs every argument, as
+# `fn(args, value, env)`, or None.
+def _variadic_builtin(name, n):
+  if (name == "stats_by" && n == 4): _stats_by
+  elif (name == "top_by" && n == 4): _top_by
+  elif (name == "comp"): _comp_fns
+  elif (name == "juxt"): _juxt
+  elif (name == "partial"): _partial
+  elif (name == "join_by"): _join_by
+  else: None
+end
+
+# Built-ins that call back into the interpreter or treat arguments specially.
+def _special_builtin(name):
+  if (false): None
+  elif (name == "is_function"): fn(a0, a1, a2, n, value, env): is_dict(a0) && a0[:kind] == "fn" end
+  elif (name == "complement"): fn(a0, a1, a2, n, value, env): _complement(a0, env) end
+  elif (name == "is_none"): fn(a0, a1, a2, n, value, env): a0 == None end
+  elif (name == "is_table"): fn(a0, a1, a2, n, value, env): is_table_cell(a0) || is_table_align(a0) end
+  elif (name == "is_blockquote"): fn(a0, a1, a2, n, value, env): to_md_name(a0) == "blockquote" end
+  elif (name == "is_thematic_break"): fn(a0, a1, a2, n, value, env): to_md_name(a0) == "Horizontal_rule" end
+  elif (name == "is_definition"): fn(a0, a1, a2, n, value, env): to_md_name(a0) == "definition" end
+  elif (name == "to_bool"): fn(a0, a1, a2, n, value, env):
+    a0 == true || (is_number(a0) && a0 != 0) || (is_string(a0) && !is_empty(a0))
+  end
+  elif (name == "range"): fn(a0, a1, a2, n, value, env):
+    if (n == 1): range(a0) else: range(a0, a1)
+  end
+  elif (name == "unique"): fn(a0, a1, a2, n, value, env): unique_by(a0, fn(x): x end) end
+  elif (name == "head"): fn(a0, a1, a2, n, value, env):
+    let piped = n == 1 && is_number(a0) && is_array(value)
+    | let arr = if (piped): value else: a0
+    | let count = if (piped): a0 elif (a1 == None): 1 else: a1
+    | arr[0:count]
+  end
+  elif (name == "tail"): fn(a0, a1, a2, n, value, env):
+    let piped = n == 1 && is_number(a0) && is_array(value)
+    | let arr = if (piped): value else: a0
+    | let count = if (piped): a0 elif (a1 == None): 1 else: a1
+    | let ln = len(arr)
+    | let from = if (ln - count < 0): 0 else: ln - count
+    | arr[from:ln]
+  end
+  elif (name == "stream_range"): fn(a0, a1, a2, n, value, env):
+    if (n == 2): stream_range(a0, a1) else: stream_range(a0, a1, a2)
+  end
+  elif (name == "send"): fn(a0, a1, a2, n, value, env):
+    if (n == 2): send(a0, a1) else: send(value, a0)
+  end
+  elif (name == "take"): fn(a0, a1, a2, n, value, env):
+    if (n == 2): take(a0, a1) else: take(value, a0)
+  end
+  elif (name == "skip"): fn(a0, a1, a2, n, value, env):
+    if (n == 2): skip(a0, a1) else: skip(value, a0)
+  end
+  elif (name == "take_while"): fn(a0, a1, a2, n, value, env):
+    let arr = if (n == 2): a0 else: value
+    | let f = if (n == 2): a1 else: a0
+    | take_while(arr, fn(item): call::_apply1(f, item, env) end)
+  end
+  elif (name == "skip_while"): fn(a0, a1, a2, n, value, env):
+    let arr = if (n == 2): a0 else: value
+    | let f = if (n == 2): a1 else: a0
+    | skip_while(arr, fn(item): call::_apply1(f, item, env) end)
+  end
+  elif (name == "map"): fn(a0, a1, a2, n, value, env): call::_builtin_map(a0, a1, env) end
+  elif (name == "filter"): fn(a0, a1, a2, n, value, env): call::_builtin_filter(a0, a1, env) end
+  elif (name == "flat_map"): fn(a0, a1, a2, n, value, env): flat_map(a0, fn(item): call::_apply1(a1, item, env) end) end
+  elif (name == "sort_by"): fn(a0, a1, a2, n, value, env): sort_by(a0, fn(item): call::_apply1(a1, item, env) end) end
+  elif (name == "group_by"): fn(a0, a1, a2, n, value, env): group_by(a0, fn(item): call::_apply1(a1, item, env) end) end
+  elif (name == "fold"): fn(a0, a1, a2, n, value, env): call::_fold(a0, a1, a2, env) end
+  elif (name == "each"): fn(a0, a1, a2, n, value, env): each(a0, fn(item): call::_apply1(a1, item, env) end) end
+  elif (name == "any"): fn(a0, a1, a2, n, value, env): any(a0, fn(item): call::_apply1(a1, item, env) end) end
+  elif (name == "all"): fn(a0, a1, a2, n, value, env): all(a0, fn(item): call::_apply1(a1, item, env) end) end
+  elif (name == "push"): fn(a0, a1, a2, n, value, env): a0 + [a1] end
+  elif (name == "pop"): fn(a0, a1, a2, n, value, env): a0[0:len(a0) - 1] end
+  elif (name == "join"): fn(a0, a1, a2, n, value, env):
+    if (n == 1 && is_array(value) && !is_array(a0)): join(value, a0)
+    else: join(a0, if (a1 == None): "" else: a1)
+  end
+  elif (name == "min"): fn(a0, a1, a2, n, value, env):
+    if (n == 1): first(sort(a0)) else: min(a0, a1)
+  end
+  elif (name == "max"): fn(a0, a1, a2, n, value, env):
+    if (n == 1): last(sort(a0)) else: max(a0, a1)
+  end
+  elif (name == "select"): fn(a0, a1, a2, n, value, env): if (a1): a0 else: None end
+  elif (name == "h1"): fn(a0, a1, a2, n, value, env): to_h(a0, 1) end
+  elif (name == "h2"): fn(a0, a1, a2, n, value, env): to_h(a0, 2) end
+  elif (name == "h3"): fn(a0, a1, a2, n, value, env): to_h(a0, 3) end
+  elif (name == "h4"): fn(a0, a1, a2, n, value, env): to_h(a0, 4) end
+  elif (name == "h5"): fn(a0, a1, a2, n, value, env): to_h(a0, 5) end
+  elif (name == "h6"): fn(a0, a1, a2, n, value, env): to_h(a0, 6) end
+  elif (name == "code"): fn(a0, a1, a2, n, value, env): to_code(value, a0) end
+  elif (name == "yaml_property"): fn(a0, a1, a2, n, value, env): _yaml_property(value, a0) end
+  elif (name == "env"): fn(a0, a1, a2, n, value, env): env end
+  elif (name == "rand"): fn(a0, a1, a2, n, value, env): if (n >= 1): rand(a0) else: rand() end
+  else: None
+end
+|
+
+# ── shapes of the host functions written in mq ───────────────────────────────
+# A module-level `let` cannot hold these in a .mqc file, so unlike the native
+# functions in the tables above they are wrapped when looked up.
+
+def _one(f):
+  fn(a0, a1, a2, n, value, env): f(a0) end
+end
+
+def _two(f):
+  fn(a0, a1, a2, n, value, env): f(a0, a1) end
+end
+
+def _one_or_two(f):
+  fn(a0, a1, a2, n, value, env): if (n >= 2): f(a0, a1) else: f(a0) end
+end
+
+def _by_count(f):
+  fn(a0, a1, a2, n, value, env): if (n >= 3): f(a0, a1, a2) elif (n == 2): f(a0, a1) else: f(a0) end
+end
+
+# `f` takes a function: an mqmq function passed at position i is wrapped so the
+# host can call it. hints[i] is the number of arguments the host passes to it,
+# 0 for a position that is not a function.
+def _wrap_arg(arg, hint, env):
+  if (hint == 0): arg else: call::_hf(arg, env, hint)
+end
+
+def _higher(f, hints):
+  fn(a0, a1, a2, n, value, env):
+    let x = _wrap_arg(a0, hints[0], env)
+    | if (n >= 3): f(x, _wrap_arg(a1, hints[1], env), _wrap_arg(a2, hints[2], env))
+      elif (n == 2): f(x, _wrap_arg(a1, hints[1], env))
+      else: f(x)
+  end
+end
+
+def _library_builtin(name):
+  if (false): None
+  elif (name == "concat"): _one(concat)
+  elif (name == "is_finite"): _one(is_finite)
+  elif (name == "is_infinite"): _one(is_infinite)
+  elif (name == "in"): _two(in)
+  elif (name == "structural_diff"): _two(structural_diff)
+  elif (name == "is_empty"): _one(is_empty)
+  elif (name == "is_h1"): _one(is_h1)
+  elif (name == "is_h2"): _one(is_h2)
+  elif (name == "is_h3"): _one(is_h3)
+  elif (name == "is_h4"): _one(is_h4)
+  elif (name == "is_h5"): _one(is_h5)
+  elif (name == "is_h6"): _one(is_h6)
+  elif (name == "is_h"): _one(is_h)
+  elif (name == "is_code"): _one(is_code)
+  elif (name == "is_list"): _one(is_list)
+  elif (name == "is_list_item"): _one(is_list)
+  elif (name == "is_table_cell"): _one(is_table_cell)
+  elif (name == "is_table_align"): _one(is_table_align)
+  elif (name == "is_html"): _one(is_html)
+  elif (name == "first"): _one(first)
+  elif (name == "last"): _one(last)
+  elif (name == "to_coroutine"): _one(to_coroutine)
+  elif (name == "collect"): _one(collect)
+  elif (name == "iterables"): _one(iterables)
+  elif (name == "wikilink"): _one(_wikilink)
+  elif (name == "debug"): _one(debug)
+  elif (name == "arrays"): _one(arrays)
+  elif (name == "booleans"): _one(booleans)
+  elif (name == "bytes"): _one(bytes)
+  elif (name == "chomp"): _one(chomp)
+  elif (name == "combinations"): _one(combinations)
+  elif (name == "common_indent"): _one(common_indent)
+  elif (name == "cumavg"): _one(cumavg)
+  elif (name == "cumsum"): _one(cumsum)
+  elif (name == "dedent"): _one(dedent)
+  elif (name == "demote_heading"): _one(demote_heading)
+  elif (name == "describe"): _one(describe)
+  elif (name == "dicts"): _one(dicts)
+  elif (name == "from_entries"): _one(from_entries)
+  elif (name == "frontmatter"): _one(frontmatter)
+  elif (name == "geomean"): _one(geomean)
+  elif (name == "human_bytes"): _one(human_bytes)
+  elif (name == "human_size"): _one(human_size)
+  elif (name == "identity"): _one(identity)
+  elif (name == "inspect"): _one(inspect)
+  elif (name == "invert"): _one(invert)
+  elif (name == "is_alnum"): _one(is_alnum)
+  elif (name == "is_alpha"): _one(is_alpha)
+  elif (name == "is_ascii"): _one(is_ascii)
+  elif (name == "is_blank"): _one(is_blank)
+  elif (name == "is_callout"): _one(is_callout)
+  elif (name == "is_digit"): _one(is_digit)
+  elif (name == "is_em"): _one(is_em)
+  elif (name == "is_integer"): _one(is_integer)
+  elif (name == "is_lower"): _one(is_lower)
+  elif (name == "is_mdx"): _one(is_mdx)
+  elif (name == "is_mdx_flow_expression"): _one(is_mdx_flow_expression)
+  elif (name == "is_mdx_js_esm"): _one(is_mdx_js_esm)
+  elif (name == "is_mdx_jsx_flow_element"): _one(is_mdx_jsx_flow_element)
+  elif (name == "is_mdx_jsx_text_element"): _one(is_mdx_jsx_text_element)
+  elif (name == "is_mdx_text_expression"): _one(is_mdx_text_expression)
+  elif (name == "is_space"): _one(is_space)
+  elif (name == "is_text"): _one(is_text)
+  elif (name == "is_toml"): _one(is_toml)
+  elif (name == "is_upper"): _one(is_upper)
+  elif (name == "is_yaml"): _one(is_yaml)
+  elif (name == "leaf_entries"): _one(leaf_entries)
+  elif (name == "lines"): _one(lines)
+  elif (name == "markdowns"): _one(markdowns)
+  elif (name == "mean"): _one(mean)
+  elif (name == "median"): _one(median)
+  elif (name == "mode"): _one(mode)
+  elif (name == "nones"): _one(nones)
+  elif (name == "numbers"): _one(numbers)
+  elif (name == "paths"): _one(paths)
+  elif (name == "product"): _one(product)
+  elif (name == "promote_heading"): _one(promote_heading)
+  elif (name == "scalars"): _one(scalars)
+  elif (name == "second"): _one(second)
+  elif (name == "shell_quote"): _one(shell_quote)
+  elif (name == "sort_natural"): _one(sort_natural)
+  elif (name == "squeeze_whitespace"): _one(squeeze_whitespace)
+  elif (name == "stddev"): _one(stddev)
+  elif (name == "strings"): _one(strings)
+  elif (name == "strip_ansi"): _one(strip_ansi)
+  elif (name == "sum"): _one(sum)
+  elif (name == "transpose"): _one(transpose)
+  elif (name == "uniq"): _one(uniq)
+  elif (name == "unlines"): _one(unlines)
+  elif (name == "unzip"): _one(unzip)
+  elif (name == "variance"): _one(variance)
+  elif (name == "words"): _one(words)
+  elif (name == "zip"): _two(zip)
+  elif (name == "bsearch"): _one_or_two(bsearch)
+  elif (name == "chunks"): _one_or_two(chunks)
+  elif (name == "count_substr"): _one_or_two(count_substr)
+  elif (name == "del_path"): _one_or_two(del_path)
+  elif (name == "del_paths"): _one_or_two(del_paths)
+  elif (name == "difference"): _one_or_two(difference)
+  elif (name == "eq"): _one_or_two(eq)
+  elif (name == "fill"): _one_or_two(fill)
+  elif (name == "gcd"): _one_or_two(gcd)
+  elif (name == "get_path"): _one_or_two(get_path)
+  elif (name == "gt"): _one_or_two(gt)
+  elif (name == "gte"): _one_or_two(gte)
+  elif (name == "histogram"): _one_or_two(histogram)
+  elif (name == "indent"): _one_or_two(indent)
+  elif (name == "interleave"): _one_or_two(interleave)
+  elif (name == "interpose"): _one_or_two(interpose)
+  elif (name == "intersection"): _one_or_two(intersection)
+  elif (name == "is_h_level"): _one_or_two(is_h_level)
+  elif (name == "lcm"): _one_or_two(lcm)
+  elif (name == "lt"): _one_or_two(lt)
+  elif (name == "lte"): _one_or_two(lte)
+  elif (name == "ltrimstr"): _one_or_two(ltrimstr)
+  elif (name == "ne"): _one_or_two(ne)
+  elif (name == "ngram"): _one_or_two(ngram)
+  elif (name == "normalize_newlines"): _one_or_two(normalize_newlines)
+  elif (name == "omit"): _one_or_two(omit)
+  elif (name == "percentile"): _one_or_two(percentile)
+  elif (name == "pick"): _one_or_two(pick)
+  elif (name == "pluck"): _one_or_two(pluck)
+  elif (name == "redact"): _one_or_two(redact)
+  elif (name == "remove_chars"): _one_or_two(remove_chars)
+  elif (name == "rsplit_once"): _one_or_two(rsplit_once)
+  elif (name == "rtrimstr"): _one_or_two(rtrimstr)
+  elif (name == "safe_filename"): _one_or_two(safe_filename)
+  elif (name == "slugify"): _one_or_two(slugify)
+  elif (name == "split_once"): _one_or_two(split_once)
+  elif (name == "to_number_or"): _one_or_two(to_number_or)
+  elif (name == "union"): _one_or_two(union)
+  elif (name == "zfill"): _one_or_two(zfill)
+  elif (name == "between"): _by_count(between)
+  elif (name == "center"): _by_count(center)
+  elif (name == "clamp"): _by_count(clamp)
+  elif (name == "get_or"): _by_count(get_or)
+  elif (name == "lpad"): _by_count(lpad)
+  elif (name == "replace_prose"): _by_count(replace_prose)
+  elif (name == "rpad"): _by_count(rpad)
+  elif (name == "set_path"): _by_count(set_path)
+  elif (name == "translate"): _by_count(translate)
+  elif (name == "accumulate"): _higher(accumulate, [0, 0, 2])
+  elif (name == "chunk_by"): _higher(chunk_by, [0, 1, 0])
+  elif (name == "compact_map"): _higher(compact_map, [0, 1, 0])
+  elif (name == "count_by"): _higher(count_by, [0, 1, 0])
+  elif (name == "find"): _higher(find, [0, 1, 0])
+  elif (name == "find_index"): _higher(find_index, [0, 1, 0])
+  elif (name == "fold_while"): _higher(fold_while, [0, 0, 2])
+  elif (name == "frequencies_by"): _higher(frequencies_by, [0, 1, 0])
+  elif (name == "index_by"): _higher(index_by, [0, 1, 0])
+  elif (name == "map_values"): _higher(map_values, [0, 1, 0])
+  elif (name == "map_while"): _higher(map_while, [0, 1, 0])
+  elif (name == "max_by"): _higher(max_by, [0, 1, 0])
+  elif (name == "merge_with"): _higher(merge_with, [0, 0, 1])
+  elif (name == "min_by"): _higher(min_by, [0, 1, 0])
+  elif (name == "partition"): _higher(partition, [0, 1, 0])
+  elif (name == "regex_replace"): _higher(regex_replace, [0, 0, 1])
+  elif (name == "reject"): _higher(reject, [0, 1, 0])
+  elif (name == "stats_by"): _higher(stats_by, [0, 1, 1])
+  elif (name == "sum_by"): _higher(sum_by, [0, 1, 0])
+  elif (name == "tap"): _higher(tap, [0, 1, 0])
+  elif (name == "top_by"): _higher(top_by, [0, 1, 0])
+  elif (name == "unique_by"): _higher(unique_by, [0, 1, 0])
+  elif (name == "update_path"): _higher(update_path, [0, 0, 1])
+  elif (name == "walk"): _higher(walk, [0, 1, 0])
+  elif (name == "with_entries"): _higher(with_entries, [0, 1, 0])
+  else: None
+end
+
+# ── standard modules ─────────────────────────────────────────────────────────
+
+# Functions of a standard module as {name: [implementation, arity]}, or None for
+# a module that is not available. As with _RECEIVER_ARITY, a call with one
+# argument fewer than `arity` gets the call's value as its first one.
+def _module_exports(name):
+  if (false): None
+  elif (name == "json"): {
+    "json_parse": [_one(json::json_parse), 1],
+    "json_try_parse": [_one(json::json_try_parse), 1],
+    "json_stringify": [_one_or_two(json::json_stringify), 1],
+    "json_pointer_to_path": [_two(json::json_pointer_to_path), 2],
+    "json_pointer_from_path": [_one(json::json_pointer_from_path), 1],
+    "json_pointer_get": [_two(json::json_pointer_get), 2],
+    "json_pointer_has": [_two(json::json_pointer_has), 2],
+    "json_pointer_set": [_by_count(json::json_pointer_set), 3],
+    "json_pointer_del": [_two(json::json_pointer_del), 2],
+    "json_diff": [_by_count(json::json_diff), 2],
+    "json_patch": [_two(json::json_patch), 2],
+    "json_merge_patch": [_two(json::json_merge_patch), 2],
+    "merge3": [_by_count(json::merge3), 3],
+    "json_to_markdown_table": [_one(json::json_to_markdown_table), 1],
+    "to_frontmatter": [_one(json::to_frontmatter), 1]
+  }
+  elif (name == "yaml"): {
+    "yaml_parse": [_one(yaml::yaml_parse), 1],
+    "yaml_try_parse": [_one(yaml::yaml_try_parse), 1],
+    "yaml_stringify": [_one(yaml::yaml_stringify), 1],
+    "yaml_to_markdown_table": [_one(yaml::yaml_to_markdown_table), 1],
+    "yaml_to_json": [_one(yaml::yaml_to_json), 1],
+    "to_frontmatter": [_one(yaml::to_frontmatter), 1]
+  }
+  elif (name == "toml"): {
+    "toml_parse": [_one(toml::toml_parse), 1],
+    "toml_try_parse": [_one(toml::toml_try_parse), 1],
+    "toml_stringify": [_one(toml::toml_stringify), 1],
+    "toml_to_json": [_one(toml::toml_to_json), 1],
+    "toml_to_markdown_table": [_one(toml::toml_to_markdown_table), 1],
+    "to_frontmatter": [_one(toml::to_frontmatter), 1]
+  }
+  elif (name == "xml"): {
+    "xml_parse": [_one(xml::xml_parse), 1],
+    "xml_try_parse": [_one(xml::xml_try_parse), 1],
+    "xml_stringify": [_one(xml::xml_stringify), 1],
+    "xml_to_markdown_table": [_one(xml::xml_to_markdown_table), 1],
+    "xml_find_all": [_two(xml::xml_find_all), 2],
+    "xml_find": [_two(xml::xml_find), 2],
+    "xml_attr": [_two(xml::xml_attr), 2],
+    "xml_text": [_one(xml::xml_text), 1],
+    "xml_to_json": [_one(xml::xml_to_json), 1]
+  }
+  elif (name == "csv"): {
+    "csv_needs_quote": [_two(csv::csv_needs_quote), 2],
+    "csv_parse_with_delimiter": [_by_count(csv::csv_parse_with_delimiter), 3],
+    "csv_parse": [_two(csv::csv_parse), 2],
+    "tsv_parse": [_two(csv::tsv_parse), 2],
+    "psv_parse": [_two(csv::psv_parse), 2],
+    "csv_stringify": [_two(csv::csv_stringify), 2],
+    "csv_to_markdown_table": [_one(csv::csv_to_markdown_table), 1],
+    "csv_to_json": [_one(csv::csv_to_json), 1],
+    "constant_fill": [_by_count(csv::constant_fill), 2],
+    "sort_rows": [_by_count(csv::sort_rows), 2]
+  }
+  elif (name == "toon"): {
+    "toon_stringify": [_one(toon::toon_stringify), 1],
+    "toon_parse": [_one(toon::toon_parse), 1],
+    "toon_try_parse": [_one(toon::toon_try_parse), 1]
+  }
+  elif (name == "cbor"): {
+    "cbor_parse": [_one(cbor::cbor_parse), 1],
+    "cbor_stringify": [_one(cbor::cbor_stringify), 1]
+  }
+  elif (name == "html"): {
+    "html_parse": [_one(html::html_parse), 1],
+    "html_stringify": [_one(html::html_stringify), 1],
+    "html_text": [_one(html::html_text), 1],
+    "html_to_json": [_one(html::html_to_json), 1],
+    "html_find_all": [_two(html::html_find_all), 2],
+    "html_find": [_two(html::html_find), 2],
+    "html_attr": [_two(html::html_attr), 2],
+    "html_select": [_two(html::html_select), 2]
+  }
+  else: None
+end
+
+# The env entry holding the functions that `import` / `include` made available,
+# keyed by the name they are called with.
+let _IMPORTS = "__imports__"
+|
+
+# The functions of a standard module, keyed by `prefix` + name.
+def _import_entries(module_name, prefix):
+  let exports = _module_exports(module_name)
+  | if (exports == None): []
+    else: foreach (e, entries(exports)): [prefix + e[0], e[1]] end
+end
+
+# Later imports replace only the names they share with earlier ones.
+def _add_imports(env, added):
+  let current = env[_IMPORTS]
+  | set(env, _IMPORTS, dict(if (current == None): added else: entries(current) + added))
+end
+
+def _imported(name, env):
+  let imports = env[_IMPORTS]
+  | if (imports == None): None else: imports[name]
+end
+
+# ── lookup ───────────────────────────────────────────────────────────────────
+
+# The implementation of a built-in, or None for a name that is not one.
+def _builtin_lookup(name):
+  let f1 = _DIRECT1[name]
+  | if (f1 != None): fn(a0, a1, a2, n, value, env): f1(a0) end
+    elif (_DIRECT2[name] != None) do
+        let f2 = _DIRECT2[name]
+        | fn(a0, a1, a2, n, value, env): f2(a0, a1) end
+      end
+    elif (_DIRECT3[name] != None) do
+        let f3 = _DIRECT3[name]
+        | fn(a0, a1, a2, n, value, env): f3(a0, a1, a2) end
+      end
+    elif (_DIRECT_N2[name] != None) do
+        let fn2 = _DIRECT_N2[name]
+        | fn(a0, a1, a2, n, value, env): if (n >= 2): fn2(a0, a1) else: fn2(a0) end
+      end
+    elif (_DIRECT0[name] != None) do
+        let f0 = _DIRECT0[name]
+        | fn(a0, a1, a2, n, value, env): f0() end
+      end
+    elif (_BY_COUNT[name] != None): _by_count(_BY_COUNT[name])
+    else do
+      let library = _library_builtin(name)
+      | if (library != None): library else: _special_builtin(name)
+    end
+end
+
+# Call `impl`, passing the call's value ahead of the arguments when exactly one
+# is missing.
+def _call_filled(impl, arity, a0, a1, a2, n, value, env):
+  if (n > 0 && arity == n + 1): impl(value, a0, a1, arity, value, env)
+  else: impl(a0, a1, a2, n, value, env)
+end
+
+# The built-in for `name`. Any other name is looked up among the imported
+# functions when it is called, since that depends on the imports that have run
+# in its scope, and reported as unknown if it is not there.
+def _builtin_impl(name):
+  let impl = _builtin_lookup(name)
+  | if (impl != None): impl
+    else: fn(a0, a1, a2, n, value, env):
+      let export = _imported(name, env)
+      | if (export == None): error("Unknown function: " + name)
+        else: _call_filled(export[0], export[1], a0, a1, a2, n, value, env)
+    end
+end
+
+# Evaluate a built-in function call.
+# args_vals is the list of already-evaluated argument values.
+def _eval_builtin(name, args_vals, value, env):
+  let n = len(args_vals)
+  | let impl = _builtin_impl(name)
+  | impl(if (n > 0): args_vals[0] else: value,
+      if (n > 1): args_vals[1] else: None,
+      if (n > 2): args_vals[2] else: None,
+      n, value, env)
+end
+
+# A built-in or imported function used as a value, e.g. `map(xs, len)` or
+# `let f = to_string`. `native` receives the argument count, so that an explicit
+# None counts as an argument just as in a direct call.
+def _builtin_value(name, env):
+  let impl = _builtin_lookup(name)
+  | let export = if (impl == None): _imported(name, env) else: [impl, _RECEIVER_ARITY[name]]
+  | if (export == None): error("Unknown function: " + name)
+    else do
+      let run = export[0]
+      | let arity = export[1]
+      | {kind: "fn", params: [{name: "args", default: None, rest: true}], body: {kind: "builtin", name: name}, env: {},
+          dflt: [None], req: 0, rest: true,
+          native: fn(a0, a1, a2, n, value):
+            if (n > 3): error("Invalid number of arguments in \"" + name + "\", expected at most 3, got " + to_string(n))
+            else: _call_filled(run, arity, a0, a1, a2, n, value, env)
+          end}
+    end
+end

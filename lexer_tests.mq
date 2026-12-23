@@ -238,3 +238,64 @@ end
 def test_lex_string_escapes(source, expected):
   assert_eq(lexer::lex(source)[0][:v], expected)
 end
+
+# -- `\( )` interpolation in plain strings --
+
+def test_backslash_paren_segments():
+  let toks = _lex("\"a\\(b)c\"")
+  | assert_eq(toks[0][:t], "istr")
+  | assert_eq(toks[0][:v], [{kind: "text", val: "a"}, {kind: "expr", val: "b"}, {kind: "text", val: "c"}])
+end
+
+# @parametrize([
+#   ["\"\\(x)\"", [{kind: "expr", val: "x"}]],
+#   ["\"\\(a)\\(b)\"", [{kind: "expr", val: "a"}, {kind: "expr", val: "b"}]],
+#   ["\"\\(f(1, (2)))\"", [{kind: "expr", val: "f(1, (2))"}]],
+#   ["\"\\(\")\")\"", [{kind: "expr", val: "\")\""}]],
+#   ["\"\\(\"\\\")\")\"", [{kind: "expr", val: "\"\\\")\""}]],
+#   ["\"\\(\"a\\(b)\")\"", [{kind: "expr", val: "\"a\\(b)\""}]],
+#   ["\"a\\n\\(b)\\t\"", [{kind: "text", val: "a\n"}, {kind: "expr", val: "b"}, {kind: "text", val: "\t"}]],
+#   ["\"${x}\\(1)\"", [{kind: "text", val: "${x}"}, {kind: "expr", val: "1"}]],
+#   ["\"あい\\(x)\"", [{kind: "text", val: "あい"}, {kind: "expr", val: "x"}]],
+# ])
+def test_backslash_paren_interpolation(source, expected):
+  assert_eq(lexer::lex(source)[0][:v], expected)
+end
+
+# @parametrize([
+#   ["\"\\\\(x)\"", "\\(x)"],
+#   ["\"a\\)b\"", "a)b"],
+# ])
+def test_backslash_paren_stays_plain_text(source, expected):
+  let toks = _lex(source)
+  | assert_eq(toks, [_tok("str", expected)])
+end
+
+# @parametrize([
+#   ["\"\\(x\""],
+#   ["\"\\(\"x)\""],
+#   ["\"\\(\"a\\(b\")\""],
+#   ["\"\\("],
+#   ["\"\\(x)abc"],
+#   ["\"\\(x)"],
+# ])
+def test_backslash_paren_errors(source):
+  assert_eq(try: lexer::lex(source) catch: "err", "err")
+end
+
+# @parametrize([
+#   ["s\"$$\"", [{kind: "text", val: "$"}]],
+#   ["s\"$$${x}\"", [{kind: "text", val: "$"}, {kind: "expr", val: "x"}]],
+# ])
+def test_interp_dollar_escape(source, expected):
+  assert_eq(lexer::lex(source)[0][:v], expected)
+end
+
+# @parametrize([
+#   ["b\"abc\"", "616263"],
+#   ["b\"a\\x00\\n\"", "61000a"],
+#   ["b\"\"", ""],
+# ])
+def test_lex_bytes(source, expected):
+  assert_eq(lexer::lex(source)[0], {t: "bytes", v: expected})
+end

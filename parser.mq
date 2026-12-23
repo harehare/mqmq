@@ -38,23 +38,25 @@
 #   ident  {kind:"ident",  name}
 #   atom   {kind:"atom",   name}             - :foo as value
 #   self   {kind:"self"}
+#   import {kind:"import", module, prefix}   - import "json" as j (prefix "j::"), include "json" (prefix "")
 #   break  {kind:"break",  val}               - break / break expr
 #   continue {kind:"continue"}
 #   try    {kind:"try",    body, catch_var, catch_body}  - try: ... catch: ... / catch(e): ...
 #   interp {kind:"interp", segs}              - s"...${expr}..." segments
 
 #
-# Parser functions take the token array and a cursor position, and return
-# {node, pos} with the position just past what they consumed.
+# The grammar lives here; parser/cursor.mq has the helpers and list parsing,
+# parser/pattern.mq the match and destructuring patterns.
 
 import "lexer"
+| include "parser/cursor"
+| include "parser/pattern"
 # Token types that form a complete primary expression on their own.
 | let _SIMPLE_TOKENS = {
   "num": true, "str": true, "bool": true, "none": true, "atom": true,
-  "ident": true, "sel": true, "dot": true, "istr": true,
+  "ident": true, "sel": true, "dot": true, "istr": true, "bytes": true,
 }
-| let _LIST_CLOSERS = {",": true, ")": true, "]": true, "}": true}
-# Keywords that start a statement dispatched by _parse_stmt, which mq also
+# Keywords that start a statement dispatched by _parse_block_stmt, which mq also
 # accepts wherever an expression is expected, e.g. `[foreach (x, xs): x, 1]`.
 | let _EXPR_STMT_KWS = {
   "def": true, "while": true, "until": true, "loop": true, "foreach": true, "try": true,
@@ -74,109 +76,8 @@ import "lexer"
 }
 |
 
-# ── cursor helpers ────────────────────────────────────────────────────────────
-
-def _at_v(toks, pos, v):  toks[pos][:v] == v       end
-def _at_eof(toks, pos):   toks[pos][:t] == "eof"   end
-
-# True at EOF or at a `,` / closing bracket. No statement can contain these, so
-# a block body stops here and leaves the token to the enclosing call, array,
-# dict or group (mirroring real mq, where a non-root body ends before them).
-def _at_body_end(toks, pos):
-  let tok = toks[pos]
-  | tok[:t] == "eof" || (tok[:t] == "op" && _LIST_CLOSERS[tok[:v]] == true)
-end
-
-# Like _at_v, but also requires the token to be an "op" token -- otherwise a
-# string literal whose contents happen to equal an operator symbol (e.g.
-# `"-"`, `"+"`) would be misread as that operator.
-def _at_op(toks, pos, v):
-  let tok = toks[pos]
-  | tok[:t] == "op" && tok[:v] == v
-end
-
-def _peekn(toks, pos, n):
-  let p = pos + n
-  | if (p < len(toks)): toks[p] else: {t: "eof", v: ""}
-end
-
-# Skip an optional token, returning the position after it.
-def _skip_v(toks, pos, v):
-  if (toks[pos][:v] == v): pos + 1 else: pos
-end
-
-# Require a token value, returning the position after it.
-def _expect_v(toks, pos, v):
-  let tok = toks[pos]
-  | if (tok[:v] == v):
-      pos + 1
-    else:
-      _syntax_error(toks, pos, "Expected '" + to_string(v) + "' but got '" + to_string(tok[:v]) + "'")
-end
-
-# Require punctuation, not a string literal with the same text.
-def _expect_op(toks, pos, v):
-  let tok = toks[pos]
-  | if (tok[:t] == "op" && tok[:v] == v):
-      pos + 1
-    else:
-      _syntax_error(toks, pos, "Expected operator '" + v + "' but got '" + to_string(tok[:v]) + "'")
-end
-
-# ── error reporting ──────────────────────────────────────────────────────────
-#
-# Tokens carry no source offsets (keeping them costs the lexer time on every
-# query), so a syntax error shows the tokens around the offending one instead:
-# `Unexpected token: ... (near: a [ 0 ] »+=« 5)`. Only the error path pays.
-
-def _tok_text(tok):
-  let t = tok[:t]
-  | if (t == "str"): "\"" + tok[:v] + "\""
-    elif (t == "atom"): ":" + tok[:v]
-    elif (t == "sel"): "." + tok[:v]
-    elif (t == "none"): "None"
-    elif (t == "eof"): "<end of query>"
-    else: to_string(tok[:v])
-end
-
-def _near(toks, pos):
-  let from = if (pos > 5): pos - 5 else: 0
-  | let to = if (pos + 3 < len(toks)): pos + 3 else: len(toks) - 1
-  | var parts = []
-  | var i = from
-  | while (i <= to):
-      let text = _tok_text(toks[i])
-      | parts += [if (i == pos): "»" + text + "«" else: text]
-      | i += 1
-    end
-  | join(parts, " ")
-end
-
-def _syntax_error(toks, pos, msg):
-  error(msg + " (near: " + _near(toks, pos) + ")")
-end
-
-# Require a token type, returning the token.
-def _expect_t(toks, pos, t):
-  let tok = toks[pos]
-  | if (tok[:t] == t):
-      tok
-    else:
-      _syntax_error(toks, pos, "Expected type '" + t + "' but got '" + tok[:t] + "'")
-end
-
 def _is_assign_op(v):
   v == "=" || v == "+=" || v == "-=" || v == "*=" || v == "/=" || v == "|=" || v == "%=" || v == "//="
-end
-
-# Append a reversed linked tail after a small array prefix. Large parser
-# lists avoid copying their growing array on every item.
-def _finish_list(prefix, tail, count):
-  prefix + reverse(foreach (i, range(0, count - 1)):
-    let item = tail[0]
-    | tail = tail[1]
-    | item
-  end)
 end
 
 # ── public entry point ────────────────────────────────────────────────────────
@@ -247,11 +148,7 @@ def _parse_pipe_rest(toks, first_r):
               | next = rr[:pos]
               | next_start = _next_stage(toks, rr[:node], next)
             end
-          | let stages = reverse(foreach (i, range(0, count - 1)):
-              let stage = reversed[0]
-              | reversed = reversed[1]
-              | stage
-            end)
+          | let stages = _unlink(reversed, count)
           | {node: {kind: "pipe", stages: stages}, pos: next}
         end
     end
@@ -259,165 +156,66 @@ end
 
 # ── statement dispatch ────────────────────────────────────────────────────────
 
+# A statement. It takes at most one trailing `as name`: expressions consume it
+# in _parse_expr, assignments and block statements attach it to the whole
+# statement, and in `let x = v as y` it belongs to the initializer.
 def _parse_stmt(toks, pos):
   let tok = toks[pos]
   | if (tok[:t] == "kw") do
       let v = tok[:v]
-      | if (v == "let"):     _parse_let(toks, pos)
-        elif (v == "var"):     _parse_var_decl(toks, pos)
-        elif (v == "def"):     _parse_def(toks, pos)
-        elif (v == "if"):      _parse_if(toks, pos)
-        elif (v == "do"):      _parse_do(toks, pos)
-        elif (v == "while"):   _parse_while(toks, pos)
-        elif (v == "until"):   _parse_until(toks, pos)
-        elif (v == "loop"):    _parse_loop(toks, pos)
-        elif (v == "foreach"): _parse_foreach(toks, pos)
-        elif (v == "break"):   _parse_break(toks, pos)
-        elif (v == "continue"): {node: {kind: "continue"}, pos: pos + 1}
-        elif (v == "try"):     _parse_try(toks, pos)
-        elif (v == "match"):   _parse_match(toks, pos)
-        elif (v == "module"):  _parse_module(toks, pos)
-        # `import "html"` / `include "x"`: the host standard modules are
-        # always available, so the statement leaves the value unchanged.
-        elif ((v == "import" || v == "include") && toks[pos + 1][:t] == "str"):
-          {node: {kind: "self"}, pos: pos + 2}
+      | if (v == "let"):   _parse_let(toks, pos)
+        elif (v == "var"): _parse_var_decl(toks, pos)
+        elif (_EXPR_STMT_KWS[v] == true || v == "if" || v == "do"):
+          _parse_alias(toks, _parse_block_stmt(toks, pos))
         else: _parse_expr(toks, pos)
     end
     elif (tok[:t] == "ident" && _is_assign_op(_peekn(toks, pos, 1)[:v])):
       _parse_assign(toks, pos)
-    elif (tok[:t] == "ident" && _at_v(toks, pos + 1, "[")):
+    elif (_starts_path(toks, pos)):
       _parse_path_assign_or_expr(toks, pos)
     else:
       _parse_expr(toks, pos)
 end
 
+# True when `as name` starts at pos.
+def _at_alias(toks, pos):
+  let tok = toks[pos]
+  | tok[:t] == "ident" && tok[:v] == "as" && toks[pos + 1][:t] == "ident"
+end
+
+# `expr as name` binds wherever an expression ends: an argument, a list item, an
+# initializer or a branch.
+def _parse_alias(toks, r):
+  if (_at_alias(toks, r[:pos])):
+      {node: {kind: "let", name: toks[r[:pos] + 1][:v], val: r[:node]}, pos: r[:pos] + 2}
+    else: r
+end
+
+# A statement introduced by `if`, `do` or a keyword in _EXPR_STMT_KWS, without
+# a trailing alias.
+def _parse_block_stmt(toks, pos):
+  let v = toks[pos][:v]
+  | if (v == "def"):     _parse_def(toks, pos)
+    elif (v == "if"):      _parse_if(toks, pos)
+    elif (v == "do"):      _parse_do(toks, pos)
+    elif (v == "while"):   _parse_while(toks, pos)
+    elif (v == "until"):   _parse_until(toks, pos)
+    elif (v == "loop"):    _parse_loop(toks, pos)
+    elif (v == "foreach"): _parse_foreach(toks, pos)
+    elif (v == "break"):   _parse_break(toks, pos)
+    elif (v == "continue"): {node: {kind: "continue"}, pos: pos + 1}
+    elif (v == "try"):     _parse_try(toks, pos)
+    elif (v == "match"):   _parse_match(toks, pos)
+    else: _parse_module(toks, pos)
+end
+
+# True when the tokens at `pos` may start an element assignment such as
+# `xs[0] += 1` or `d.a = 2`.
+def _starts_path(toks, pos):
+  toks[pos][:t] == "ident" && (_at_v(toks, pos + 1, "[") || toks[pos + 1][:t] == "sel" || toks[pos + 1][:t] == "dot")
+end
+
 # ── let / var / assign ────────────────────────────────────────────────────────
-
-# Array pattern: [a, b] or [head, ..tail]. Small patterns use the direct
-# loop; after roughly 64 comma-separated names, foreach collects the tail
-# without copying the growing names array for each binding.
-def _parse_array_pattern_simple(toks, pos):
-  var names = []
-  | var rest = None
-  | var cur = pos + 1
-  | while (!_at_v(toks, cur, "]") && !_at_eof(toks, cur) && cur < pos + 128):
-      if (_at_op(toks, cur, "..")) do
-          rest = _expect_t(toks, cur + 1, "ident")[:v]
-          | cur = cur + 2
-        end
-      else do
-          names += [_expect_t(toks, cur, "ident")[:v]]
-          | cur = cur + 1
-        end
-      | cur = _skip_v(toks, cur, ",")
-    end
-  | if (!_at_v(toks, cur, "]") && !_at_eof(toks, cur)) do
-      let tail = foreach (i, range(cur, _find_closer(toks, cur))):
-        if (i < cur): continue
-        elif (_at_v(toks, cur, "]") || _at_eof(toks, cur)): break
-        elif (_at_op(toks, cur, "..")) do
-          rest = _expect_t(toks, cur + 1, "ident")[:v]
-          | cur = _skip_v(toks, cur + 2, ",")
-          | continue
-        end
-        else do
-          let name = _expect_t(toks, cur, "ident")[:v]
-          | cur = _skip_v(toks, cur + 1, ",")
-          | name
-        end
-      end
-      | names = names + tail
-    end
-  | {node: {kind: "arraypat", names: names, rest: rest}, pos: _expect_v(toks, cur, "]")}
-end
-
-# Dict pattern (shorthand bind): {name, age}. Use the same collection
-# threshold as array patterns to avoid repeated copies for long patterns.
-def _parse_dict_pattern_simple(toks, pos):
-  var names = []
-  | var cur = pos + 1
-  | while (!_at_v(toks, cur, "}") && !_at_eof(toks, cur) && cur < pos + 128):
-      names += [_expect_t(toks, cur, "ident")[:v]]
-      | cur = _skip_v(toks, cur + 1, ",")
-    end
-  | if (!_at_v(toks, cur, "}") && !_at_eof(toks, cur)) do
-      let tail = foreach (i, range(cur, _find_closer(toks, cur))):
-        if (i < cur): continue
-        elif (_at_v(toks, cur, "}") || _at_eof(toks, cur)): break
-        else do
-          let name = _expect_t(toks, cur, "ident")[:v]
-          | cur = _skip_v(toks, cur + 1, ",")
-          | name
-        end
-      end
-      | names = names + tail
-    end
-  | {node: {kind: "dictpat", names: names}, pos: _expect_v(toks, cur, "}")}
-end
-
-# A pattern is "simple" when it only binds names (`[a, ..rest]`, `{name, age}`).
-# Those keep the flat {names, rest} nodes; a pattern with nested patterns,
-# literals or `key: pattern` entries becomes a parraypat / pdictpat node.
-def _pattern_is_simple(toks, pos):
-  let closer = _find_closer(toks, pos + 1)
-  | var simple = true
-  | var i = pos + 1
-  | while (simple && i < closer):
-      let tok = toks[i]
-      | if (!(tok[:t] == "ident" || tok[:v] == "," || tok[:v] == "..")): simple = false
-      | i += 1
-    end
-  | simple
-end
-
-def _parse_array_pattern(toks, pos):
-  if (_pattern_is_simple(toks, pos)): _parse_array_pattern_simple(toks, pos)
-  else do
-    var items = []
-    | var rest = None
-    | var cur = pos + 1
-    | while (!_at_v(toks, cur, "]") && !_at_eof(toks, cur)):
-        if (_at_op(toks, cur, "..")) do
-            rest = _expect_t(toks, cur + 1, "ident")[:v]
-            | cur = cur + 2
-          end
-        else do
-            let pr = _parse_match_pattern(toks, cur)
-            | items += [pr[:node]]
-            | cur = pr[:pos]
-          end
-        | cur = _skip_v(toks, cur, ",")
-      end
-    | {node: {kind: "parraypat", items: items, rest: rest}, pos: _expect_v(toks, cur, "]")}
-  end
-end
-
-def _parse_dict_pattern(toks, pos):
-  if (_pattern_is_simple(toks, pos)): _parse_dict_pattern_simple(toks, pos)
-  else do
-    var entries = []
-    | var cur = pos + 1
-    | while (!_at_v(toks, cur, "}") && !_at_eof(toks, cur)):
-        let key = _expect_t(toks, cur, "ident")[:v]
-        | if (_at_op(toks, cur + 1, ":")) do
-            let pr = _parse_match_pattern(toks, cur + 2)
-            | entries += [{key: key, pat: pr[:node]}]
-            | cur = pr[:pos]
-          end
-          else do
-            entries += [{key: key, pat: {kind: "bindpat", name: key}}]
-            | cur = cur + 1
-          end
-        | cur = _skip_v(toks, cur, ",")
-      end
-    | {node: {kind: "pdictpat", entries: entries}, pos: _expect_v(toks, cur, "}")}
-  end
-end
-
-def _parse_destructure_pattern(toks, pos):
-  if (_at_v(toks, pos, "[")): _parse_array_pattern(toks, pos)
-  else: _parse_dict_pattern(toks, pos)
-end
 
 def _parse_let(toks, pos):
   _parse_binding(toks, pos, "let", "let_destructure")
@@ -443,9 +241,11 @@ def _parse_binding(toks, pos, kind, destructure_kind):
   end
 end
 
+# The right-hand side is parsed without an alias: in `a = 2 as b`, `b` binds
+# the result of the assignment, not `2`.
 def _parse_assign(toks, pos):
-  let vr = _parse_expr(toks, pos + 2)
-  | {node: {kind: "assign", name: toks[pos][:v], op: toks[pos + 1][:v], val: vr[:node]}, pos: vr[:pos]}
+  let vr = _parse_binary(toks, pos + 2, 1)
+  | _parse_alias(toks, {node: {kind: "assign", name: toks[pos][:v], op: toks[pos + 1][:v], val: vr[:node]}, pos: vr[:pos]})
 end
 
 # `xs[0] += 1`, `d[:a][:b] = 2`: an assignment to an element. The target is
@@ -466,8 +266,8 @@ def _parse_path_assign_or_expr(toks, pos):
   let r = _parse_postfix(toks, pos)
   | let target = _path_of(r[:node])
   | if (target != None && _is_assign_op(toks[r[:pos]][:v]) && toks[r[:pos]][:t] == "op") do
-      let vr = _parse_expr(toks, r[:pos] + 1)
-      | {node: {kind: "assign_path", name: target[:name], path: target[:path], op: toks[r[:pos]][:v], val: vr[:node]}, pos: vr[:pos]}
+      let vr = _parse_binary(toks, r[:pos] + 1, 1)
+      | _parse_alias(toks, {node: {kind: "assign_path", name: target[:name], path: target[:path], op: toks[r[:pos]][:v], val: vr[:node]}, pos: vr[:pos]})
     end
   else: _parse_expr(toks, pos)
 end
@@ -493,29 +293,29 @@ def _parse_def(toks, pos):
   | {node: {kind: "def", name: name, params: pr[:params], body: br[:node]}, pos: p5}
 end
 
-def _parse_params(toks, pos):
-  var params = []
-  | var tail = None
-  | var tail_count = 0
-  | var cur = pos
-  | while (!_at_v(toks, cur, ")") && !_at_eof(toks, cur)):
-      let name = _expect_t(toks, cur, "ident")[:v]
-      | cur = cur + 1
-      | var default_node = None
-      | if (_at_v(toks, cur, "=")) do
-          let sv = _parse_expr(toks, cur + 1)
-          | default_node = sv[:node]
-          | cur = sv[:pos]
-        end
-      | let param = {name: name, default: default_node}
-      | if (len(params) < 32): params += [param]
-        else do
-          tail = [param, tail]
-          | tail_count += 1
-        end
-      | cur = _skip_v(toks, cur, ",")
+def _parse_param(toks, pos):
+  if (_at_op(toks, pos, "*")) do
+    let name = _expect_t(toks, pos + 1, "ident")[:v]
+    | if (!_at_op(toks, pos + 2, ")")): _syntax_error(toks, pos, "Variadic parameter must be the last parameter")
+      else: {node: {name: name, default: None, rest: true}, pos: pos + 2}
+  end
+  else: _parse_named_param(toks, pos)
+end
+
+def _parse_named_param(toks, pos):
+  let name = _expect_t(toks, pos, "ident")[:v]
+  | if (_at_v(toks, pos + 1, "=")) do
+      let dr = _parse_expr(toks, pos + 2)
+      | {node: {name: name, default: dr[:node]}, pos: dr[:pos]}
     end
-  | {params: if (tail_count == 0): params else: _finish_list(params, tail, tail_count), pos: cur}
+    else: {node: {name: name, default: None}, pos: pos + 1}
+end
+
+# The parameters between `(` and `)`; `pos` is the position after `(`, and the
+# returned one that of `)`.
+def _parse_params(toks, pos):
+  let list = _parse_list(toks, pos, ")", _parse_param)
+  | {params: list[:items], pos: list[:pos]}
 end
 
 # ── if / elif / else ──────────────────────────────────────────────────────────
@@ -530,23 +330,18 @@ end
 def _parse_if(toks, pos):
   let cr = _parse_cond(toks, pos + 1)
   | let tr = _parse_if_body(toks, cr[:pos])
-  | var elifs = []
-  | var tail = None
-  | var tail_count = 0
+  | var elifs = None
+  | var count = 0
   | var cur = tr[:pos]
   | while (_at_v(toks, cur, "elif")):
       let ec = _parse_cond(toks, cur + 1)
       | let eb = _parse_if_body(toks, ec[:pos])
-      | let branch = {cond: ec[:node], body: eb[:node]}
-      | if (len(elifs) < 32): elifs += [branch]
-        else do
-          tail = [branch, tail]
-          | tail_count += 1
-        end
+      | elifs = [{cond: ec[:node], body: eb[:node]}, elifs]
+      | count += 1
       | cur = eb[:pos]
     end
   | let else_res = _parse_opt_else(toks, cur)
-  | {node: {kind: "if", cond: cr[:node], then: tr[:node], elifs: if (tail_count == 0): elifs else: _finish_list(elifs, tail, tail_count), else_br: else_res[:node]}, pos: else_res[:pos]}
+  | {node: {kind: "if", cond: cr[:node], then: tr[:node], elifs: _unlink(elifs, count), else_br: else_res[:node]}, pos: else_res[:pos]}
 end
 
 def _parse_opt_else(toks, cur):
@@ -573,7 +368,7 @@ def _parse_if_body(toks, pos):
     elif (toks[pos][:t] == "kw" && v == "let"): _parse_let(toks, pos)
     elif (toks[pos][:t] == "kw" && v == "var"): _parse_var_decl(toks, pos)
     elif (toks[pos][:t] == "ident" && _is_assign_op(_peekn(toks, pos, 1)[:v])): _parse_assign(toks, pos)
-    elif (toks[pos][:t] == "ident" && _at_v(toks, pos + 1, "[")): _parse_path_assign_or_expr(toks, pos)
+    elif (_starts_path(toks, pos)): _parse_path_assign_or_expr(toks, pos)
     else: _parse_expr(toks, pos)
 end
 
@@ -678,9 +473,8 @@ def _parse_match(toks, pos):
 end
 
 def _parse_match_arms(toks, pos):
-  var arms = []
-  | var tail = None
-  | var tail_count = 0
+  var arms = None
+  | var count = 0
   | var cur = pos
   | while (_at_op(toks, cur, "|")):
       let pr = _parse_match_pattern(toks, cur + 1)
@@ -690,52 +484,11 @@ def _parse_match_arms(toks, pos):
                    end
                    else: {guard: None, pos: pr[:pos]}
       | let br = _parse_if_body(toks, _expect_v(toks, gr[:pos], ":"))
-      | let arm = {pattern: pr[:node], guard: gr[:guard], body: br[:node]}
-      | if (len(arms) < 32): arms += [arm]
-        else do
-          tail = [arm, tail]
-          | tail_count += 1
-        end
+      | arms = [{pattern: pr[:node], guard: gr[:guard], body: br[:node]}, arms]
+      | count += 1
       | cur = br[:pos]
     end
-  | {arms: if (tail_count == 0): arms else: _finish_list(arms, tail, tail_count), pos: cur}
-end
-
-# Or-pattern: p1 || p2 || p3
-def _parse_match_pattern(toks, pos):
-  let pr = _parse_match_pattern_atom(toks, pos)
-  | var node = pr[:node]
-  | var cur  = pr[:pos]
-  | while (_at_op(toks, cur, "||")):
-      let rr = _parse_match_pattern_atom(toks, cur + 1)
-      | node = {kind: "orpat", left: node, right: rr[:node]}
-      | cur  = rr[:pos]
-    end
-  | {node: node, pos: cur}
-end
-
-def _parse_match_pattern_atom(toks, pos):
-  let tok = toks[pos]
-  | if (tok[:t] == "ident" && tok[:v] == "_"):
-      {node: {kind: "wildpat"}, pos: pos + 1}
-    elif (tok[:t] == "atom"):
-      {node: {kind: "typepat", name: tok[:v]}, pos: pos + 1}
-    elif (tok[:t] == "num"):
-      {node: {kind: "litpat", val: {kind: "num", val: to_number(tok[:v])}}, pos: pos + 1}
-    elif (tok[:t] == "str"):
-      {node: {kind: "litpat", val: {kind: "str", val: tok[:v]}}, pos: pos + 1}
-    elif (tok[:t] == "bool"):
-      {node: {kind: "litpat", val: {kind: "bool", val: tok[:v] == "true"}}, pos: pos + 1}
-    elif (tok[:t] == "none"):
-      {node: {kind: "litpat", val: {kind: "none"}}, pos: pos + 1}
-    elif (tok[:v] == "["):
-      _parse_array_pattern(toks, pos)
-    elif (tok[:v] == "{"):
-      _parse_dict_pattern(toks, pos)
-    elif (tok[:t] == "ident"):
-      {node: {kind: "bindpat", name: tok[:v]}, pos: pos + 1}
-    else:
-      _syntax_error(toks, pos, "Invalid match pattern at token: " + to_string(tok[:v]))
+  | {arms: _unlink(arms, count), pos: cur}
 end
 
 # ── module (inline) ──────────────────────────────────────────────────────────
@@ -764,7 +517,7 @@ end
 
 # ── expression (operator precedence) ─────────────────────────────────────────
 
-def _parse_expr(toks, pos):  _parse_binary(toks, pos, 1) end
+def _parse_expr(toks, pos):  _parse_alias(toks, _parse_binary(toks, pos, 1)) end
 
 # List items that are a single value need no operator-precedence walk. Keep
 # the normal parser for anything followed by an operator or postfix access.
@@ -806,6 +559,7 @@ def _parse_binary(toks, pos, min_prec):
               {node: {kind: "num", val: to_number(rhs[:v])}, pos: cur + 2}
             elif (rhs[:t] == "ident" && after_rhs[:v] != "::" &&
                 after_rhs[:v] != "(" && after_rhs[:v] != "[" &&
+                after_rhs[:t] != "sel" && after_rhs[:t] != "dot" &&
                 !(after_rhs[:t] == "op" && after_rhs[:v] == "?") &&
                 _op_prec(after_rhs) < prec + 1):
               {node: {kind: "ident", name: rhs[:v]}, pos: cur + 2}
@@ -827,12 +581,7 @@ def _parse_binary(toks, pos, min_prec):
         end
       | if (count < 8): {node: node, pos: cur}
         else do
-          let rest = reverse(foreach (j, range(0, count - 8)):
-            let stage = tail[0]
-            | tail = tail[1]
-            | stage
-          end)
-          | {node: {kind: "bin_chain", first: flat_first, stages: prefix + rest}, pos: cur}
+          {node: {kind: "bin_chain", first: flat_first, stages: prefix + _unlink(tail, count - 7)}, pos: cur}
         end
     end
 end
@@ -849,12 +598,11 @@ def _flatten_bin_chain(node, count):
       | cursor = cursor[:left]
       | i += 1
     end
-  | let stages = foreach (j, range(0, count - 1)):
+  | {kind: "bin_chain", first: cursor, stages: foreach (j, range(0, count - 1)):
       let stage = reversed[0]
       | reversed = reversed[1]
       | stage
-    end
-  | {kind: "bin_chain", first: cursor, stages: stages}
+    end}
 end
 
 # Binding power of a binary operator token, or 0 for any other token.
@@ -910,15 +658,34 @@ end
 def _parse_postfix(toks, pos):
   let br = _parse_primary(toks, pos)
   | let grouped = _at_op(toks, pos, "(")
-  | if (_at_postfix(toks[br[:pos]], br[:node], grouped)): _parse_postfix_ops(toks, br[:node], br[:pos], grouped)
+  | if (_at_postfix(toks, br[:pos], br[:node], grouped)): _parse_postfix_ops(toks, br[:node], br[:pos], grouped)
     else: br
+end
+
+# Nodes that `.key` can follow: `d.a`, `self.a`, `f().a`, `.h1.depth`.
+| let _KEY_BASES = {
+  "ident": true, "self": true, "import": true, "call": true, "apply": true, "idx": true,
+  "dkey": true, "slice": true, "sel": true, "pipe": true, "dict": true,
+}
+|
+
+# `.key` after a value reads a dict key or a Markdown attribute. After a
+# selector it applies the next selector, as in `.h1.depth`.
+def _key_access(node, name):
+  if (node[:kind] == "sel"): {kind: "pipe", stages: [node, {kind: "sel", name: name}]}
+  elif (node[:kind] == "pipe"): {kind: "pipe", stages: node[:stages] + [{kind: "sel", name: name}]}
+  else: {kind: "dkey", base: node, key: name, dot: true}
 end
 
 # `(` starts a call on a bare name, on a parenthesized group (`(fn(x): x)(1)`)
 # and on a subscript or an earlier such call (`fns[0](1)`, `(f)(1)(2)`).
 # `callable` says the node so far is one of the latter two.
-def _at_postfix(tok, node, callable):
-  tok[:v] == "[" || (tok[:t] == "op" && ((tok[:v] == "(" && (callable || node[:kind] == "ident")) || tok[:v] == "?"))
+def _at_postfix(toks, pos, node, callable):
+  let tok = toks[pos]
+  | if (tok[:t] == "op"): tok[:v] == "[" || tok[:v] == "?" || (tok[:v] == "(" && (callable || node[:kind] == "ident"))
+    elif (tok[:t] == "sel"): _KEY_BASES[node[:kind]] == true
+    elif (tok[:t] == "dot"): _KEY_BASES[node[:kind]] == true && toks[pos + 1][:t] == "str"
+    else: tok[:v] == "["
 end
 
 def _parse_postfix_ops(toks, base_node, pos, grouped):
@@ -926,11 +693,21 @@ def _parse_postfix_ops(toks, base_node, pos, grouped):
   | var cur  = pos
   | var callable = grouped
   | let named = !grouped
-  | while (_at_postfix(toks[cur], node, callable)):
+  | while (_at_postfix(toks, cur, node, callable)):
       if (_at_v(toks, cur, "[")) do
           let r = _parse_subscript(toks, node, cur)
           | node = r[:node]
           | cur  = r[:pos]
+          | callable = true
+        end
+      elif (toks[cur][:t] == "sel") do
+          node = _key_access(node, toks[cur][:v])
+          | cur = cur + 1
+          | callable = true
+        end
+      elif (toks[cur][:t] == "dot") do
+          node = _key_access(node, toks[cur + 1][:v])
+          | cur = cur + 2
           | callable = true
         end
       elif (_at_op(toks, cur, "?")) do
@@ -941,7 +718,7 @@ def _parse_postfix_ops(toks, base_node, pos, grouped):
           let ar = _parse_call_args(toks, cur + 1)
           | if (named && node[:kind] == "ident") do
               node = {kind: "call", name: node[:name], args: ar[:args]}
-              | callable = false
+              | callable = true
             end
             else do
               node = {kind: "apply", callee: node, args: ar[:args]}
@@ -953,67 +730,27 @@ def _parse_postfix_ops(toks, base_node, pos, grouped):
   | {node: node, pos: cur}
 end
 
-# Find the token that closes the bracket already opened before `pos`, by
-# tracking nested "(", "[", "{" opens so a closer belonging to a nested
-# list/call/dict is skipped rather than mistaken for ours. Bounds the range()
-# below to this list's own token span instead of `range(cur, len(toks) - 1)`
-# (the rest of the whole file), which otherwise makes parsing every list/call
-# after the first one quadratic in file size when a query has several of
-# them: each one's range used to reach all the way to eof.
-def _find_closer(toks, pos):
-  var depth = 0
-  | var cur = pos
-  | let n = len(toks)
-  | while (cur < n):
-      let tok = toks[cur]
-      | let t = tok[:t]
-      | if (t == "eof"): break
-      | if (t == "op") do
-          let v = tok[:v]
-          | if (v == "(" || v == "[" || v == "{"):
-              depth += 1
-            elif (v == ")" || v == "]" || v == "}") do
-              if (depth == 0): break
-              | depth -= 1
-            end
-        end
-      | cur += 1
-    end
-  | cur
-end
-
 # A call argument may be a pipe, as in mq: `join(xs | map(f), ",")`. The
 # first stage keeps the cheap list-item path; `|` is checked once after it.
 def _parse_arg(toks, pos):
   _parse_pipe_rest(toks, _parse_list_expr(toks, pos))
 end
 
-# Collect list elements through the host foreach accumulator. Advancing cur
-# past an expression lets later positions skip tokens consumed by that item.
-# This avoids copying the growing result array for every element. The empty
-# and one-item cases return before creating a range, which matters for many
-# small lists embedded in one large query.
 def _parse_call_args(toks, pos):
-  if (_at_op(toks, pos, ")")):
-    {args: [], pos: pos + 1}
-  else do
-    let first_arg = _parse_arg(toks, pos)
-    | var cur = _skip_v(toks, first_arg[:pos], ",")
-    | if (_at_op(toks, cur, ")")):
-        {args: [first_arg[:node]], pos: cur + 1}
-      else do
-        let rest = foreach (i, range(cur, _find_closer(toks, cur))):
-          if (i < cur): continue
-          elif (_at_op(toks, cur, ")") || _at_eof(toks, cur)): break
-          else do
-            let ar = _parse_arg(toks, cur)
-            | cur = _skip_v(toks, ar[:pos], ",")
-            | ar[:node]
-          end
-        end
-        | {args: [first_arg[:node]] + rest, pos: _expect_op(toks, cur, ")")}
-      end
-  end
+  let list = _parse_list(toks, pos, ")", _parse_arg)
+  | {args: list[:items], pos: _expect_op(toks, list[:pos], ")")}
+end
+
+# `import "json" as j` / `include "json"`: `prefix` is what the module's
+# functions are called with ("j::", or "" for an include). As in mq, the first
+# `as` of an import names the module, not a variable; a later `as` (or one after
+# an include) binds the value, like after any expression.
+def _parse_module_directive(toks, pos):
+  let module_name = toks[pos + 1][:v]
+  | if (toks[pos][:v] == "include"): {node: {kind: "import", "module": module_name, prefix: ""}, pos: pos + 2}
+    elif (_at_alias(toks, pos + 2)):
+      {node: {kind: "import", "module": module_name, prefix: toks[pos + 3][:v] + "::"}, pos: pos + 4}
+    else: {node: {kind: "import", "module": module_name, prefix: module_name + "::"}, pos: pos + 2}
 end
 
 # ── primary ────────────────────────────────────────────────────────────────────
@@ -1033,7 +770,13 @@ def _parse_primary(toks, pos):
     elif (t == "sel"):
       {node: {kind: "sel",  name: tok[:v]}, pos: pos + 1}
     elif (t == "dot"):
-      {node: {kind: "dot"},               pos: pos + 1}
+      # `."a b"` reads a key that is not an identifier.
+      if (toks[pos + 1][:t] == "str"):
+        {node: {kind: "dkey", base: {kind: "self"}, key: toks[pos + 1][:v], dot: true}, pos: pos + 2}
+      else:
+        {node: {kind: "dot"},             pos: pos + 1}
+    elif (t == "bytes"):
+      {node: {kind: "bytes", val: tok[:v]}, pos: pos + 1}
     elif (t == "istr"):
       {node: {kind: "interp", segs: _parse_interp_segs(tok[:v])}, pos: pos + 1}
     elif (t == "bool"):
@@ -1042,6 +785,8 @@ def _parse_primary(toks, pos):
       {node: {kind: "none"},               pos: pos + 1}
     elif (t == "atom"):
       {node: {kind: "atom", name: tok[:v]}, pos: pos + 1}
+    elif (t == "kw" && (tok[:v] == "import" || tok[:v] == "include") && toks[pos + 1][:t] == "str"):
+      _parse_module_directive(toks, pos)
     elif (t == "kw" && tok[:v] == "fn" && _at_op(toks, pos + 1, ":")):
       _parse_implicit_fn(toks, pos)
     elif ((t == "kw" && tok[:v] == "fn") || (t == "op" && tok[:v] == "->")):
@@ -1053,7 +798,7 @@ def _parse_primary(toks, pos):
     elif (t == "kw" && tok[:v] == "do"):
       _parse_do(toks, pos)
     elif (t == "kw" && _EXPR_STMT_KWS[tok[:v]] == true):
-      _parse_stmt(toks, pos)
+      _parse_block_stmt(toks, pos)
     elif (t == "kw" && tok[:v] == "self"):
       {node: {kind: "self"}, pos: pos + 1}
     elif (t == "kw" && tok[:v] == "nodes"):
@@ -1098,55 +843,39 @@ def _parse_implicit_fn(toks, pos):
   | {node: {kind: "fn", params: [{name: "self", default: None}], body: {kind: "pipe", stages: stages}}, pos: _skip_fn_end(toks, br[:pos])}
 end
 
+# `...expr` inside an array or dict literal.
+def _parse_spread(toks, pos):
+  let r = _parse_expr(toks, pos + 1)
+  | {node: {kind: "spread", expr: r[:node]}, pos: r[:pos]}
+end
+
+# An array element may be a pipe, as a call argument may.
+def _parse_element(toks, pos):
+  if (_at_op(toks, pos, "...")): _parse_spread(toks, pos)
+  else: _parse_arg(toks, pos)
+end
+
 def _parse_array(toks, pos):
-  let p2 = pos + 1
-  | if (_at_op(toks, p2, "]")):
-      {node: {kind: "arr", items: []}, pos: p2 + 1}
-    else do
-      let first_item = _parse_list_expr(toks, p2)
-      | var cur = _skip_v(toks, first_item[:pos], ",")
-      | if (_at_op(toks, cur, "]")):
-          {node: {kind: "arr", items: [first_item[:node]]}, pos: cur + 1}
-        else do
-          let rest = foreach (i, range(cur, _find_closer(toks, cur))):
-            if (i < cur): continue
-            elif (_at_op(toks, cur, "]") || _at_eof(toks, cur)): break
-            else do
-              let ir = _parse_list_expr(toks, cur)
-              | cur = _skip_v(toks, ir[:pos], ",")
-              | ir[:node]
-            end
-          end
-          | {node: {kind: "arr", items: [first_item[:node]] + rest}, pos: _expect_op(toks, cur, "]")}
-        end
-    end
+  let list = _parse_list(toks, pos + 1, "]", _parse_element)
+  | {node: {kind: "arr", items: list[:items]}, pos: _expect_op(toks, list[:pos], "]")}
+end
+
+# `key: value`, or a `...dict` spread whose "key" marks it as one.
+def _parse_pair(toks, pos):
+  if (_at_op(toks, pos, "...")) do
+    let sr = _parse_spread(toks, pos)
+    | {node: {key: {kind: "spread"}, val: sr[:node][:expr]}, pos: sr[:pos]}
+  end
+  else do
+    let key = _parse_dict_key(toks[pos])
+    | let vr = _parse_arg(toks, _expect_v(toks, pos + 1, ":"))
+    | {node: {key: key, val: vr[:node]}, pos: vr[:pos]}
+  end
 end
 
 def _parse_dict(toks, pos):
-  let p2 = pos + 1
-  | if (_at_op(toks, p2, "}")):
-      {node: {kind: "dict", pairs: []}, pos: p2 + 1}
-    else do
-      let first_key = _parse_dict_key(toks[p2])
-      | let first_val = _parse_list_expr(toks, _expect_v(toks, p2 + 1, ":"))
-      | var cur = _skip_v(toks, first_val[:pos], ",")
-      | let first_pair = {key: first_key, val: first_val[:node]}
-      | if (_at_op(toks, cur, "}")):
-          {node: {kind: "dict", pairs: [first_pair]}, pos: cur + 1}
-        else do
-          let rest = foreach (i, range(cur, _find_closer(toks, cur))):
-            if (i < cur): continue
-            elif (_at_op(toks, cur, "}") || _at_eof(toks, cur)): break
-            else do
-              let key = _parse_dict_key(toks[cur])
-              | let vr = _parse_list_expr(toks, _expect_v(toks, cur + 1, ":"))
-              | cur = _skip_v(toks, vr[:pos], ",")
-              | {key: key, val: vr[:node]}
-            end
-          end
-          | {node: {kind: "dict", pairs: [first_pair] + rest}, pos: _expect_op(toks, cur, "}")}
-        end
-    end
+  let list = _parse_list(toks, pos + 1, "}", _parse_pair)
+  | {node: {kind: "dict", pairs: list[:items]}, pos: _expect_op(toks, list[:pos], "}")}
 end
 
 def _parse_dict_key(ktok):

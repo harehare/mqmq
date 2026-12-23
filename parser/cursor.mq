@@ -1,0 +1,172 @@
+# mqmq/parser/cursor.mq
+# Token cursor, syntax errors and list parsing shared by the parser modules.
+#
+# Parser functions take the token array and a cursor position, and return
+# {node, pos} with the position just past what they consumed.
+
+# Tokens that no statement can contain, so a body stops in front of them.
+let _LIST_CLOSERS = {",": true, ")": true, "]": true, "}": true}
+|
+
+# ── cursor helpers ────────────────────────────────────────────────────────────
+
+def _at_v(toks, pos, v):  toks[pos][:v] == v       end
+def _at_eof(toks, pos):   toks[pos][:t] == "eof"   end
+
+# True at EOF or at a `,` / closing bracket. No statement can contain these, so
+# a block body stops here and leaves the token to the enclosing call, array,
+# dict or group (mirroring real mq, where a non-root body ends before them).
+def _at_body_end(toks, pos):
+  let tok = toks[pos]
+  | tok[:t] == "eof" || (tok[:t] == "op" && _LIST_CLOSERS[tok[:v]] == true)
+end
+
+# Like _at_v, but also requires the token to be an "op" token -- otherwise a
+# string literal whose contents happen to equal an operator symbol (e.g.
+# `"-"`, `"+"`) would be misread as that operator.
+def _at_op(toks, pos, v):
+  let tok = toks[pos]
+  | tok[:t] == "op" && tok[:v] == v
+end
+
+def _peekn(toks, pos, n):
+  let p = pos + n
+  | if (p < len(toks)): toks[p] else: {t: "eof", v: ""}
+end
+
+# Skip an optional token, returning the position after it.
+def _skip_v(toks, pos, v):
+  if (toks[pos][:v] == v): pos + 1 else: pos
+end
+
+# Require a token value, returning the position after it.
+def _expect_v(toks, pos, v):
+  let tok = toks[pos]
+  | if (tok[:v] == v):
+      pos + 1
+    else:
+      _syntax_error(toks, pos, "Expected '" + to_string(v) + "' but got '" + to_string(tok[:v]) + "'")
+end
+
+# Require punctuation, not a string literal with the same text.
+def _expect_op(toks, pos, v):
+  let tok = toks[pos]
+  | if (tok[:t] == "op" && tok[:v] == v):
+      pos + 1
+    else:
+      _syntax_error(toks, pos, "Expected operator '" + v + "' but got '" + to_string(tok[:v]) + "'")
+end
+
+# ── error reporting ──────────────────────────────────────────────────────────
+#
+# Tokens carry no source offsets (keeping them costs the lexer time on every
+# query), so a syntax error shows the tokens around the offending one instead:
+# `Unexpected token: ... (near: a [ 0 ] »+=« 5)`. Only the error path pays.
+
+def _tok_text(tok):
+  let t = tok[:t]
+  | if (t == "str"): "\"" + tok[:v] + "\""
+    elif (t == "atom"): ":" + tok[:v]
+    elif (t == "sel"): "." + tok[:v]
+    elif (t == "none"): "None"
+    elif (t == "eof"): "<end of query>"
+    else: to_string(tok[:v])
+end
+
+def _near(toks, pos):
+  let from = if (pos > 5): pos - 5 else: 0
+  | let to = if (pos + 3 < len(toks)): pos + 3 else: len(toks) - 1
+  | var parts = []
+  | var i = from
+  | while (i <= to):
+      let text = _tok_text(toks[i])
+      | parts += [if (i == pos): "»" + text + "«" else: text]
+      | i += 1
+    end
+  | join(parts, " ")
+end
+
+def _syntax_error(toks, pos, msg):
+  error(msg + " (near: " + _near(toks, pos) + ")")
+end
+
+# Require a token type, returning the token.
+def _expect_t(toks, pos, t):
+  let tok = toks[pos]
+  | if (tok[:t] == t):
+      tok
+    else:
+      _syntax_error(toks, pos, "Expected type '" + t + "' but got '" + tok[:t] + "'")
+end
+
+# ── lists ────────────────────────────────────────────────────────────────────
+
+# The items of a linked list {[last, [..., [first, None]]]} of `count` items,
+# first to last. Growing a list this way does not copy it for every item.
+def _unlink(list, count):
+  if (count == 0): []
+  else:
+    reverse(foreach (i, range(0, count - 1)):
+      let item = list[0]
+      | list = list[1]
+      | item
+    end)
+end
+
+# Find the token that closes the bracket already opened before `pos`, by
+# tracking nested "(", "[", "{" opens so a closer belonging to a nested
+# list/call/dict is skipped rather than mistaken for ours. Bounds the range()
+# below to this list's own token span instead of `range(cur, len(toks) - 1)`
+# (the rest of the whole file), which otherwise makes parsing every list/call
+# after the first one quadratic in file size when a query has several of
+# them: each one's range used to reach all the way to eof.
+def _find_closer(toks, pos):
+  var depth = 0
+  | var cur = pos
+  | let n = len(toks)
+  | while (cur < n):
+      let tok = toks[cur]
+      | let t = tok[:t]
+      | if (t == "eof"): break
+      | if (t == "op") do
+          let v = tok[:v]
+          | if (v == "(" || v == "[" || v == "{"):
+              depth += 1
+            elif (v == ")" || v == "]" || v == "}") do
+              if (depth == 0): break
+              | depth -= 1
+            end
+        end
+      | cur += 1
+    end
+  | cur
+end
+
+# Comma-separated items up to `closer`, which starts at `pos` just past the
+# opening bracket. `item(toks, pos)` parses one item. Returns
+# {items, pos} with the position of the closer, which is not consumed.
+#
+# Items are collected by the host `foreach`, which does not copy the result for
+# every element: the cursor advances past each item and later positions skip
+# the tokens it consumed. The empty and one-item cases return before creating a
+# range, which matters for many small lists embedded in one large query.
+def _parse_list(toks, pos, closer, item):
+  if (_at_op(toks, pos, closer) || _at_eof(toks, pos)): {items: [], pos: pos}
+  else do
+    let first_item = item(toks, pos)
+    | var cur = _skip_v(toks, first_item[:pos], ",")
+    | if (_at_op(toks, cur, closer) || _at_eof(toks, cur)): {items: [first_item[:node]], pos: cur}
+      else do
+        let rest = foreach (i, range(cur, _find_closer(toks, cur))):
+          if (i < cur): continue
+          elif (_at_op(toks, cur, closer) || _at_eof(toks, cur)): break
+          else do
+            let r = item(toks, cur)
+            | cur = _skip_v(toks, r[:pos], ",")
+            | r[:node]
+          end
+        end
+        | {items: [first_item[:node]] + rest, pos: cur}
+      end
+  end
+end

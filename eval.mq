@@ -7,6 +7,14 @@
 # The AST is compiled once into closures (see "compilation to closures"
 # below), and the closures are run against a value and an environment.
 #
+# This file is the compiler; its runtime support lives in eval/:
+#   builtins.mq   built-in functions
+#   call.mq       calling function values
+#   ops.mq        operators
+#   pattern.mq    destructuring and match patterns
+#   selectors.mq  selectors
+#   lift.mq       rewrite for break / continue inside an operand
+#
 # mq_eval(ast, value, env) → {val: <result>, env: <updated_env>}
 #   ast   - AST node produced by parser.mq, or a mq_compile result
 #   value - current "self" value flowing through the pipeline
@@ -15,1147 +23,20 @@
 # mq_compile(ast) compiles an AST ahead of time. Evaluate the result any
 # number of times without compiling again.
 
-import "yaml"
-| import "html"
-| let _HEADING_NAMES = {h1: true, h2: true, h3: true, h4: true, h5: true, h6: true}
-| let _ITEM_LITERAL_BIN_OPS = {
-    "+": true, "-": true, "*": true, "/": true, "%": true,
-    "==": true, "!=": true, "<": true, "<=": true, ">": true, ">=": true,
-  }
+import "eval/builtins" as builtins
+| import "eval/call" as call
+| import "eval/lift" as lift
+| import "eval/ops" as ops
+| import "eval/pattern" as pattern
+| import "eval/selectors" as selectors
 |
 
 # ── environment helpers ───────────────────────────────────────────────────────
 
-# Bind a name in the environment, returning the new env.
-def _env_set(env, name, val):
-  set(env, name, val)
-end
 
 # Read the control-flow signal ("none" | "break" | "continue") off an eval result.
 def _ctrl(r):
   if (r[:ctrl] == None): "none" else: r[:ctrl]
-end
-
-# Bind an array or dict destructuring pattern (see parser.mq's "arraypat" /
-# "dictpat" nodes) against a value, returning the updated env. Batch large
-# patterns; constructing the binding list costs more than set() for small ones.
-def _bind_pattern(pat, val, env):
-  if (pat[:kind] == "arraypat") do
-      let names = pat[:names]
-      | let value_len = len(val)
-      | if (len(names) >= 32) do
-            let bindings = map(range(0, len(names) - 1), fn(i):
-              [names[i], if (i < value_len): val[i] else: None]
-            end)
-            | let with_rest = if (pat[:rest] == None): bindings
-              else: bindings + [[pat[:rest], if (len(names) < value_len): val[len(names):value_len] else: []]]
-            | dict(entries(env) + with_rest)
-          end
-        else do
-            var e = env
-            | var i = 0
-            | while (i < len(names)):
-                e = _env_set(e, names[i], if (i < value_len): val[i] else: None)
-                | i += 1
-              end
-            | if (pat[:rest] != None):
-                e = _env_set(e, pat[:rest], if (len(names) < value_len): val[len(names):value_len] else: [])
-            | e
-          end
-    end
-  else do
-      let names = pat[:names]
-      | if (len(names) >= 32) do
-            let bindings = map(names, fn(name): [name, val[name]] end)
-            | dict(entries(env) + bindings)
-          end
-        else do
-            var e = env
-            | var i = 0
-            | while (i < len(names)):
-                e = _env_set(e, names[i], val[names[i]])
-                | i += 1
-              end
-            | e
-          end
-    end
-end
-
-def _has_all(d, names):
-  var ok = true
-  | var i = 0
-  | while (ok && i < len(names)):
-      if (!has(d, names[i])): ok = false
-      | i += 1
-    end
-  | ok
-end
-
-# Bind a `let` / `var` destructuring pattern. A pattern that only binds names
-# leaves the names it has no value for as None; one with nested patterns or
-# literals must fit the value, as in mq.
-def _destructure(pat, val, env):
-  let k = pat[:kind]
-  | if (k == "arraypat" || k == "dictpat"): _bind_pattern(pat, val, env)
-    else do
-      let r = _match_pattern(pat, val, env)
-      | if (r[:matched]): r[:env] else: error("Destructuring pattern did not match value")
-    end
-end
-
-# ── match / pattern matching ────────────────────────────────────────────────
-
-def _match_type(name, val):
-  if (name == "string"): is_string(val)
-  elif (name == "number"): is_number(val)
-  elif (name == "array"): is_array(val)
-  elif (name == "dict"): is_dict(val)
-  elif (name == "bool"): is_bool(val)
-  elif (name == "none"): val == None
-  else: false
-end
-
-# Value of a literal pattern. Parsed literals are number, string, boolean, or
-# None nodes, read straight from the AST; any other node is compiled.
-def _lit_value(lit, val, env):
-  let k = lit[:kind]
-  | if (k == "num" || k == "str" || k == "bool"): lit[:val]
-    elif (k == "none"): None
-    else: mq_eval(lit, val, env)[:val]
-end
-
-# Try to match `val` against a single pattern node, returning
-# {matched: bool, env: <env with any bindings applied>}.
-def _match_pattern(pat, val, env):
-  let k = pat[:kind]
-  | if (k == "wildpat"):
-      {matched: true, env: env}
-    elif (k == "bindpat"):
-      {matched: true, env: _env_set(env, pat[:name], val)}
-    elif (k == "typepat"):
-      {matched: _match_type(pat[:name], val), env: env}
-    elif (k == "litpat"):
-      {matched: val == _lit_value(pat[:val], val, env), env: env}
-    elif (k == "orpat") do
-        let lr = _match_pattern(pat[:left], val, env)
-        | if (lr[:matched]): lr else: _match_pattern(pat[:right], val, env)
-      end
-    elif (k == "parraypat") do
-        let items = pat[:items]
-        | if (!is_array(val)): {matched: false, env: env}
-          elif (pat[:rest] == None && len(items) != len(val)): {matched: false, env: env}
-          elif (len(val) < len(items)): {matched: false, env: env}
-          else do
-            var e = env
-            | var ok = true
-            | var i = 0
-            | while (ok && i < len(items)):
-                let r = _match_pattern(items[i], val[i], e)
-                | if (r[:matched]): e = r[:env] else: ok = false
-                | i += 1
-              end
-            | if (!ok): {matched: false, env: env}
-              elif (pat[:rest] != None): {matched: true, env: _env_set(e, pat[:rest], val[len(items):len(val)])}
-              else: {matched: true, env: e}
-          end
-      end
-    elif (k == "pdictpat") do
-        let entries = pat[:entries]
-        | if (!is_dict(val)): {matched: false, env: env}
-          else do
-            var e = env
-            | var ok = true
-            | var i = 0
-            | while (ok && i < len(entries)):
-                let en = entries[i]
-                | if (!has(val, en[:key])): ok = false
-                  else do
-                    let r = _match_pattern(en[:pat], val[en[:key]], e)
-                    | if (r[:matched]): e = r[:env] else: ok = false
-                  end
-                | i += 1
-              end
-            | if (ok): {matched: true, env: e} else: {matched: false, env: env}
-          end
-      end
-    elif (k == "arraypat") do
-        if (!is_array(val)) do
-            {matched: false, env: env}
-          end
-        elif (pat[:rest] == None && len(pat[:names]) != len(val)) do
-            {matched: false, env: env}
-          end
-        elif (pat[:rest] != None && len(val) < len(pat[:names])) do
-            {matched: false, env: env}
-          end
-        else do
-            {matched: true, env: _bind_pattern(pat, val, env)}
-          end
-      end
-    elif (k == "dictpat") do
-        if (!is_dict(val)): {matched: false, env: env}
-        elif (!_has_all(val, pat[:names])): {matched: false, env: env}
-        else: {matched: true, env: _bind_pattern(pat, val, env)}
-      end
-    else:
-      {matched: false, env: env}
-end
-
-# ── apply a closure (fn node) to arguments ───────────────────────────────────
-
-# Apply a single-arg fn closure to one argument.
-def _apply1(fn_val, arg, env):
-  let p = if (len(fn_val[:params]) == 0): "_" else: fn_val[:params][0][:name]
-  | let call_env = set(fn_val[:env], p, arg)
-  | _call_body(fn_val, arg, call_env)
-end
-
-# Left-fold arr with fn(acc, item), starting from init. (Backs `fold`; done by
-# hand with a while loop.)
-def _fold(arr, init, fn_val, env):
-  if (has(fn_val, "kind") && fn_val[:kind] == "fn" && len(arr) > 0) do
-      let params = fn_val[:params]
-      | let p1 = if (len(params) > 0): params[0][:name] else: "_"
-      | let p2 = if (len(params) > 1): params[1][:name] else: "_"
-      | let closure_env = fn_val[:env]
-      | let body = _body_code(fn_val)
-      | var acc = init
-      | var i = 0
-      | let n = len(arr)
-      | while (i < n):
-          let item = arr[i]
-          | acc = body(acc, set(set(closure_env, p1, acc), p2, item))
-          | i += 1
-        end
-      | acc
-    end
-  else do
-      var acc = init
-      | var i = 0
-      | let n = len(arr)
-      | while (i < n):
-          acc = _apply2(fn_val, acc, arr[i], env)
-          | i += 1
-        end
-      | acc
-    end
-end
-
-# Apply a two-arg fn closure.
-def _apply2(fn_val, a1, a2, env):
-  let params = fn_val[:params]
-  | let p1 = if (len(params) > 0): params[0][:name] else: "_"
-  | let p2 = if (len(params) > 1): params[1][:name] else: "_"
-  | let call_env = set(set(fn_val[:env], p1, a1), p2, a2)
-  | _call_body(fn_val, a1, call_env)
-end
-
-# ── Markdown filters ────────────────────────────────────────────────────
-
-# Make a wikilink from a scalar, or from every item in an array.  This returns
-# ordinary Markdown text rather than a parsed node because mq's native runtime
-# has a wikilink selector but no corresponding node constructor.
-def _wikilink(value):
-  if (is_array(value)):
-    map(value, fn(item): _wikilink(item) end)
-  else:
-    "[[" + to_string(value) + "]]"
-end
-
-# Serialize a value as one YAML property.  Collections are indented beneath
-# the property key; scalar values stay on the same line.  `yaml_stringify` is
-# delegated to mq's standard yaml module, rather than reimplemented here.
-def _yaml_property(value, key):
-  let yaml = yaml::yaml_stringify(value)
-  | if (is_array(value) || is_dict(value)):
-      key + ":\n" + indent(yaml, "  ")
-    else:
-      key + ": " + yaml
-end
-
-# ── selector evaluation ───────────────────────────────────────────────────────
-
-# Predicate for a named selector, or None for an unknown name.
-def _sel_pred(name):
-  if (name == "h1"): fn(node): is_h1(node) end
-  elif (name == "h2"): fn(node): is_h2(node) end
-  elif (name == "h3"): fn(node): is_h3(node) end
-  elif (name == "h4"): fn(node): is_h4(node) end
-  elif (name == "h5"): fn(node): is_h5(node) end
-  elif (name == "h6"): fn(node): is_h6(node) end
-  elif (name == "h"): fn(node): _HEADING_NAMES[to_md_name(node)] != None end
-  elif (name == "code"): fn(node): is_code(node) end
-  elif (name == "list" || name == "list_item"): fn(node): is_list(node) end
-  elif (name == "table_cell"): fn(node): is_table_cell(node) end
-  elif (name == "table_align"): fn(node): is_table_align(node) end
-  elif (name == "table"): fn(node): is_table_cell(node) || is_table_align(node) end
-  elif (name == "blockquote"): fn(node): to_md_name(node) == "blockquote" end
-  elif (name == "thematic_break"): fn(node): to_md_name(node) == "Horizontal_rule" end
-  elif (name == "html"): fn(node): is_html(node) end
-  elif (name == "definition"): fn(node): to_md_name(node) == "definition" end
-  else: None
-end
-
-# Selectors without an interpreter-specific implementation apply the host's
-# selector to each node. A node it does not match yields None and is dropped.
-|
-
-# Apply a host selector to a node or to every node of an array, keeping what it finds.
-def _apply_host_sel(f, value):
-  let found = map(if (is_array(value)): value else: [value], f)
-  | filter(found, fn(r): r != None end)
-end
-
-# Filter a value (array of nodes or a single node) by a selector predicate.
-def _apply_sel(pred, value):
-  if (is_array(value)):
-    filter(value, pred)
-  elif (pred(value)):
-    [value]
-  else:
-    []
-end
-
-# ── built-in functions ────────────────────────────────────────────────────────
-
-# `map(items, f)` for a function value `f`. A body of the form `item OP
-# <number>` reads only its parameter, so it needs no per-item environment.
-def _builtin_map(items, f, env):
-  if (has(f, "kind") && f[:kind] == "fn" && len(items) > 0) do
-      let p = if (len(f[:params]) == 0): "_" else: f[:params][0][:name]
-      | let body = f[:body]
-      | if (_is_item_literal_bin(body, p)) do
-            let op = body[:op]
-            | let right = body[:right][:val]
-            | map(items, fn(item): _eval_bin(op, item, right) end)
-          end
-        else do
-            let closure_env = f[:env]
-            | let run = _body_code(f)
-            | map(items, fn(item): run(item, set(closure_env, p, item)) end)
-          end
-    end
-  else:
-    map(items, fn(item): _apply1(f, item, env) end)
-end
-
-def _builtin_filter(items, f, env):
-  if (has(f, "kind") && f[:kind] == "fn" && len(items) > 0) do
-      let p = if (len(f[:params]) == 0): "_" else: f[:params][0][:name]
-      | let body = f[:body]
-      | if (_is_item_literal_bin(body, p)) do
-            let op = body[:op]
-            | let right = body[:right][:val]
-            | filter(items, fn(item): _eval_bin(op, item, right) end)
-          end
-        else do
-            let closure_env = f[:env]
-            | let run = _body_code(f)
-            | filter(items, fn(item): run(item, set(closure_env, p, item)) end)
-          end
-    end
-  else:
-    filter(items, fn(item): _apply1(f, item, env) end)
-end
-
-# Every built-in as `fn(a0, a1, a2, n, value, env)`: the first three argument
-# values (a0 is the current value when there are no arguments, a1 and a2 are
-# None when missing), the argument count, and the call's value and env. The
-# table is indexed once per call site, when the call is compiled, instead of
-# scanning a chain of name comparisons on every call.
-# Built-ins that forward their arguments unchanged to the host function of the
-# same name, grouped by how many arguments they pass. The tables hold the
-# built-in functions themselves, which a .mqc file can store; a table of `fn`
-# closures cannot be stored. A built-in that this mq lacks (older versions, or
-# builds without a feature) is None here instead of failing to load the module,
-# and is then reported as an unknown function when called.
-let _DIRECT0 = {
-  "all_symbols": try: (all_symbols) catch: None, "infinite": try: (infinite) catch: None,
-  "nan": try: (nan) catch: None, "now": try: (now) catch: None,
-  "to_break": try: (to_break) catch: None, "to_hr": try: (to_hr) catch: None,
-  "uuid": try: (uuid) catch: None, "uuid_v4": try: (uuid_v4) catch: None,
-  "uuid_v7": try: (uuid_v7) catch: None
-}
-|
-
-let _DIRECT1 = {
-  "bit_length": try: (bit_length) catch: None,
-  "abs": try: (abs) catch: None, "acos": try: (acos) catch: None,
-  "ascii_downcase": try: (ascii_downcase) catch: None,
-  "ascii_upcase": try: (ascii_upcase) catch: None, "asin": try: (asin) catch: None,
-  "atan": try: (atan) catch: None, "base64": try: (base64) catch: None,
-  "base64d": try: (base64d) catch: None, "base64d_bytes": try: (base64d_bytes) catch: None,
-  "base64url": try: (base64url) catch: None, "base64urld": try: (base64urld) catch: None,
-  "base64urld_bytes": try: (base64urld_bytes) catch: None,
-  "basename": try: (basename) catch: None, "bnot": try: (bnot) catch: None,
-  "casefold": try: (casefold) catch: None, "cbrt": try: (cbrt) catch: None,
-  "ceil": try: (ceil) catch: None, "close": try: (close) catch: None,
-  "compact": try: (compact) catch: None, "cos": try: (cos) catch: None,
-  "cosh": try: (cosh) catch: None, "dirname": try: (dirname) catch: None,
-  "downcase": try: (downcase) catch: None, "entries": try: (entries) catch: None,
-  "error": try: (error) catch: None, "exp": try: (exp) catch: None,
-  "explode": try: (explode) catch: None, "extname": try: (extname) catch: None,
-  "extract_urls": try: (extract_urls) catch: None, "flatten": try: (flatten) catch: None,
-  "floor": try: (floor) catch: None, "from_date": try: (from_date) catch: None,
-  "from_hex": try: (from_hex) catch: None, "from_html": try: (from_html) catch: None,
-  "get_location": try: (get_location) catch: None, "get_title": try: (get_title) catch: None,
-  "get_url": try: (get_url) catch: None, "gmtime": try: (gmtime) catch: None,
-  "grapheme_len": try: (grapheme_len) catch: None, "graphemes": try: (graphemes) catch: None,
-  "hexdump": try: (hexdump) catch: None, "html_escape": try: (html_escape) catch: None,
-  "html_unescape": try: (html_unescape) catch: None, "implode": try: (implode) catch: None,
-  "intern": try: (intern) catch: None, "is_nan": try: (is_nan) catch: None,
-  "keys": try: (keys) catch: None, "len": try: (len) catch: None, "ln": try: (ln) catch: None,
-  "localtime": try: (localtime) catch: None, "log10": try: (log10) catch: None,
-  "log2": try: (log2) catch: None, "ltrim": try: (ltrim) catch: None,
-  "md5": try: (md5) catch: None, "mktime": try: (mktime) catch: None,
-  "negate": try: (negate) catch: None, "next": try: (next) catch: None,
-  "not": try: (not) catch: None, "print": try: (print) catch: None,
-  "regex_escape": try: (regex_escape) catch: None, "reverse": try: (reverse) catch: None,
-  "round": try: (round) catch: None, "rtrim": try: (rtrim) catch: None,
-  "sanitize_html": try: (sanitize_html) catch: None, "sha256": try: (sha256) catch: None,
-  "sha512": try: (sha512) catch: None, "sin": try: (sin) catch: None,
-  "sinh": try: (sinh) catch: None, "sort": try: (sort) catch: None,
-  "sqrt": try: (sqrt) catch: None, "stderr": try: (stderr) catch: None,
-  "stem": try: (stem) catch: None, "strip_tags": try: (strip_tags) catch: None,
-  "tan": try: (tan) catch: None, "tanh": try: (tanh) catch: None,
-  "to_array": try: (to_array) catch: None, "to_blockquote": try: (to_blockquote) catch: None,
-  "to_boolean": try: (to_boolean) catch: None, "to_bytes": try: (to_bytes) catch: None,
-  "to_code_inline": try: (to_code_inline) catch: None,
-  "to_delete": try: (to_delete) catch: None, "to_em": try: (to_em) catch: None,
-  "to_footnote_ref": try: (to_footnote_ref) catch: None, "to_hex": try: (to_hex) catch: None,
-  "to_html": try: (to_html) catch: None, "to_markdown": try: (to_markdown) catch: None,
-  "to_markdown_string": try: (to_markdown_string) catch: None,
-  "to_math": try: (to_math) catch: None, "to_math_inline": try: (to_math_inline) catch: None,
-  "to_md_fragment": try: (to_md_fragment) catch: None,
-  "to_md_html": try: (to_md_html) catch: None, "to_md_name": try: (to_md_name) catch: None,
-  "to_md_table_align": try: (to_md_table_align) catch: None,
-  "to_md_table_row": try: (to_md_table_row) catch: None,
-  "to_md_text": try: (to_md_text) catch: None, "to_mdx": try: (to_mdx) catch: None,
-  "to_number": try: (to_number) catch: None, "to_string": try: (to_string) catch: None,
-  "to_strong": try: (to_strong) catch: None, "to_text": try: (to_text) catch: None,
-  "trim": try: (trim) catch: None, "trunc": try: (trunc) catch: None,
-  "type": try: (type) catch: None, "upcase": try: (upcase) catch: None,
-  "url_decode": try: (url_decode) catch: None, "url_encode": try: (url_encode) catch: None,
-  "utf8": try: (utf8) catch: None, "utf8bytelen": try: (utf8bytelen) catch: None,
-  "values": try: (values) catch: None
-}
-|
-
-let _DIRECT2 = {
-  "attr": try: (attr) catch: None, "del": try: (del) catch: None,
-  "ends_with": try: (ends_with) catch: None, "pow": try: (pow) catch: None,
-  "regex_match": try: (regex_match) catch: None, "split": try: (split) catch: None,
-  "starts_with": try: (starts_with) catch: None, "to_code": try: (to_code) catch: None,
-  "to_h": try: (to_h) catch: None, "to_md_list": try: (to_md_list) catch: None
-}
-|
-
-let _DIRECT3 = {
-  "gsub": try: (gsub) catch: None, "replace": try: (replace) catch: None,
-  "set": try: (set) catch: None, "set_attr": try: (set_attr) catch: None
-}
-|
-
-let _DIRECT_N2 = {
-  "hmac_sha256": try: (hmac_sha256) catch: None, "hmac_sha512": try: (hmac_sha512) catch: None,
-  "regex_match_info": try: (regex_match_info) catch: None,
-  "hash": try: (hash) catch: None,
-  "add": try: (add) catch: None, "and": try: (and) catch: None,
-  "atan2": try: (atan2) catch: None, "band": try: (band) catch: None,
-  "bor": try: (bor) catch: None, "capture": try: (capture) catch: None,
-  "coalesce": try: (coalesce) catch: None, "convert": try: (convert) catch: None,
-  "date_relative": try: (date_relative) catch: None, "decode": try: (decode) catch: None,
-  "div": try: (div) catch: None, "encode": try: (encode) catch: None,
-  "glob_match": try: (glob_match) catch: None, "has": try: (has) catch: None,
-  "hypot": try: (hypot) catch: None, "index": try: (index) catch: None,
-  "indices": try: (indices) catch: None,
-  "is_not_regex_match": try: (is_not_regex_match) catch: None,
-  "is_regex_match": try: (is_regex_match) catch: None,
-  "markdown_escape": try: (markdown_escape) catch: None, "mod": try: (mod) catch: None,
-  "mul": try: (mul) catch: None, "or": try: (or) catch: None, "pack": try: (pack) catch: None,
-  "path_join": try: (path_join) catch: None, "repeat": try: (repeat) catch: None,
-  "rindex": try: (rindex) catch: None, "scan": try: (scan) catch: None,
-  "set_check": try: (set_check) catch: None, "set_children": try: (set_children) catch: None,
-  "set_code_block_lang": try: (set_code_block_lang) catch: None,
-  "set_list_ordered": try: (set_list_ordered) catch: None,
-  "set_ref": try: (set_ref) catch: None, "shift_left": try: (shift_left) catch: None,
-  "shift_right": try: (shift_right) catch: None, "shuffle": try: (shuffle) catch: None,
-  "split_records": try: (split_records) catch: None, "strftime": try: (strftime) catch: None,
-  "strptime": try: (strptime) catch: None, "sub": try: (sub) catch: None,
-  "to_date": try: (to_date) catch: None, "to_footnote": try: (to_footnote) catch: None,
-  "token_count": try: (token_count) catch: None,
-  "unicode_normalize": try: (unicode_normalize) catch: None,
-  "unpack": try: (unpack) catch: None, "update": try: (update) catch: None,
-  "word_wrap": try: (word_wrap) catch: None, "xor": try: (xor) catch: None
-}
-|
-
-# The names _special_builtin handles, so that a name that is not a built-in is
-# rejected without walking its chain.
-let _SPECIAL = {
-  "html::html_parse": true, "html::html_stringify": true, "html::html_find_all": true,
-  "html::html_find": true, "html::html_attr": true, "html::html_text": true,
-  "html::html_to_json": true, "html::html_select": true,
-  "accumulate": true, "all": true, "any": true, "arrays": true, "between": true,
-  "blockquote": true, "bold": true, "booleans": true, "bsearch": true, "bytes": true,
-  "center": true, "chars": true, "chomp": true, "chunk_by": true, "chunks": true,
-  "clamp": true, "code": true, "code_inline": true, "collect": true, "combinations": true,
-  "common_indent": true, "compact_map": true, "contains": true, "count_by": true,
-  "count_substr": true, "cumavg": true, "cumsum": true, "date_add": true,
-  "date_diff": true, "debug": true, "dedent": true, "del_path": true, "del_paths": true,
-  "demote_heading": true, "describe": true, "dicts": true, "difference": true, "each": true,
-  "env": true, "eq": true, "fill": true, "filter": true, "find": true, "find_index": true,
-  "first": true, "flat_map": true, "flip": true, "fold": true, "fold_while": true,
-  "frequencies_by": true, "from_entries": true, "frontmatter": true, "gcd": true,
-  "geomean": true, "get": true, "get_or": true, "get_path": true, "group_by": true, "gt": true,
-  "gte": true, "h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
-  "head": true, "histogram": true, "human_bytes": true, "human_size": true, "identity": true,
-  "indent": true, "index_by": true, "insert": true, "inspect": true, "interleave": true,
-  "interpose": true, "intersection": true, "invert": true, "is_alnum": true, "is_alpha": true,
-  "is_array": true, "is_ascii": true, "is_blank": true, "is_blockquote": true, "is_bool": true,
-  "is_bytes": true, "is_callout": true, "is_code": true, "is_coroutine": true,
-  "is_definition": true, "is_dict": true, "is_digit": true, "is_em": true, "is_empty": true,
-  "is_h": true, "is_h1": true, "is_h2": true, "is_h3": true, "is_h4": true, "is_h5": true,
-  "is_h6": true, "is_h_level": true, "is_html": true, "is_integer": true, "is_list": true,
-  "is_list_item": true, "is_lower": true, "is_markdown": true, "is_mdx": true,
-  "is_mdx_flow_expression": true, "is_mdx_js_esm": true, "is_mdx_jsx_flow_element": true,
-  "is_mdx_jsx_text_element": true, "is_mdx_text_expression": true, "is_none": true,
-  "is_number": true, "is_space": true, "is_string": true, "is_table": true,
-  "is_table_align": true, "is_table_cell": true, "is_text": true, "is_thematic_break": true,
-  "is_toml": true, "is_upper": true, "is_yaml": true, "italic": true, "iterables": true,
-  "join": true, "last": true, "lcm": true, "leaf_entries": true, "lines": true, "log": true,
-  "lower": true, "lpad": true, "lt": true, "lte": true, "ltrimstr": true, "map": true,
-  "map_values": true, "map_while": true, "markdowns": true, "max": true, "max_by": true,
-  "mean": true, "median": true, "merge_defaults": true, "merge_with": true, "min": true,
-  "min_by": true, "mode": true, "ne": true, "ngram": true, "nones": true,
-  "normalize_newlines": true, "numbers": true, "omit": true, "partition": true, "paths": true,
-  "percentile": true, "pick": true, "pluck": true, "pop": true, "product": true,
-  "promote_heading": true, "push": true, "rand": true, "rand_int": true, "random_string": true,
-  "range": true, "redact": true, "regex_replace": true, "reject": true, "remove_chars": true,
-  "replace_prose": true, "rpad": true, "rsplit_once": true, "rtrimstr": true,
-  "safe_filename": true, "sample": true, "scalars": true, "second": true, "select": true,
-  "send": true, "set_path": true, "shell_quote": true, "skip": true, "skip_while": true,
-  "slice": true, "slugify": true, "sort_by": true, "sort_natural": true, "split_once": true,
-  "squeeze_whitespace": true, "stats_by": true, "stddev": true, "stream_range": true,
-  "strike": true, "strings": true, "strip_ansi": true, "sum": true, "sum_by": true,
-  "tail": true, "take": true, "take_while": true, "tally": true, "tap": true, "to_bool": true,
-  "to_callout": true, "to_coroutine": true, "to_date_iso8601": true, "to_definition": true,
-  "to_image": true, "to_link": true, "to_md_table_cell": true, "to_number_or": true,
-  "token_compress": true, "top_by": true, "translate": true, "transpose": true,
-  "truncate": true, "union": true, "uniq": true, "unique": true, "unique_by": true,
-  "unlines": true, "unzip": true, "update_path": true, "upper": true, "variance": true,
-  "walk": true, "wikilink": true, "with_entries": true, "words": true, "yaml_property": true,
-  "zfill": true, "zip": true
-}
-
-|
-
-# Built-ins with their own argument handling, or that call back into the
-# interpreter. They are matched by name rather than held in a table of closures.
-def _special_builtin(name):
-  if (false): None
-
-  # Type predicates
-  elif (name == "is_empty"): fn(a0, a1, a2, n, value, env): is_empty(a0) end
-  elif (name == "is_array"): fn(a0, a1, a2, n, value, env): is_array(a0) end
-  elif (name == "is_dict"): fn(a0, a1, a2, n, value, env): is_dict(a0) end
-  elif (name == "is_string"): fn(a0, a1, a2, n, value, env): is_string(a0) end
-  elif (name == "is_number"): fn(a0, a1, a2, n, value, env): is_number(a0) end
-  elif (name == "is_bool"): fn(a0, a1, a2, n, value, env): is_bool(a0) end
-  elif (name == "is_none"): fn(a0, a1, a2, n, value, env): a0 == None end
-
-  # Markdown node type predicates
-  elif (name == "is_h1"): fn(a0, a1, a2, n, value, env): is_h1(a0) end
-  elif (name == "is_h2"): fn(a0, a1, a2, n, value, env): is_h2(a0) end
-  elif (name == "is_h3"): fn(a0, a1, a2, n, value, env): is_h3(a0) end
-  elif (name == "is_h4"): fn(a0, a1, a2, n, value, env): is_h4(a0) end
-  elif (name == "is_h5"): fn(a0, a1, a2, n, value, env): is_h5(a0) end
-  elif (name == "is_h6"): fn(a0, a1, a2, n, value, env): is_h6(a0) end
-  elif (name == "is_h"): fn(a0, a1, a2, n, value, env): is_h(a0) end
-  elif (name == "is_code"): fn(a0, a1, a2, n, value, env): is_code(a0) end
-  elif (name == "is_list"): fn(a0, a1, a2, n, value, env): is_list(a0) end
-  elif (name == "is_list_item"): fn(a0, a1, a2, n, value, env): is_list(a0) end
-  elif (name == "is_table_cell"): fn(a0, a1, a2, n, value, env): is_table_cell(a0) end
-  elif (name == "is_table_align"): fn(a0, a1, a2, n, value, env): is_table_align(a0) end
-  elif (name == "is_table"): fn(a0, a1, a2, n, value, env): is_table_cell(a0) || is_table_align(a0) end
-  elif (name == "is_blockquote"): fn(a0, a1, a2, n, value, env): to_md_name(a0) == "blockquote" end
-  elif (name == "is_thematic_break"): fn(a0, a1, a2, n, value, env): to_md_name(a0) == "Horizontal_rule" end
-  elif (name == "is_html"): fn(a0, a1, a2, n, value, env): is_html(a0) end
-  elif (name == "is_definition"): fn(a0, a1, a2, n, value, env): to_md_name(a0) == "definition" end
-
-  # Conversion
-  elif (name == "to_bool"): fn(a0, a1, a2, n, value, env):
-    a0 == true || (is_number(a0) && a0 != 0) || (is_string(a0) && !is_empty(a0))
-  end
-
-  # Collection inspection
-  elif (name == "first"): fn(a0, a1, a2, n, value, env): first(a0) end
-  elif (name == "last"): fn(a0, a1, a2, n, value, env): last(a0) end
-
-  # Collection construction / transformation
-  elif (name == "range"): fn(a0, a1, a2, n, value, env):
-    if (n == 1): range(a0) else: range(a0, a1)
-  end
-  elif (name == "unique"): fn(a0, a1, a2, n, value, env): unique_by(a0, fn(x): x end) end
-  elif (name == "head"): fn(a0, a1, a2, n, value, env):
-    let piped = n == 1 && is_number(a0) && is_array(value)
-    | let arr = if (piped): value else: a0
-    | let count = if (piped): a0 elif (a1 == None): 1 else: a1
-    | arr[0:count]
-  end
-  elif (name == "tail"): fn(a0, a1, a2, n, value, env):
-    let piped = n == 1 && is_number(a0) && is_array(value)
-    | let arr = if (piped): value else: a0
-    | let count = if (piped): a0 elif (a1 == None): 1 else: a1
-    | let ln = len(arr)
-    | let from = if (ln - count < 0): 0 else: ln - count
-    | arr[from:ln]
-  end
-  elif (name == "zip"): fn(a0, a1, a2, n, value, env): zip(a0, a1) end
-
-  # Coroutine / lazy stream builtins (no interpreted `yield`, see Known Limitations).
-  elif (name == "is_coroutine"): fn(a0, a1, a2, n, value, env): is_coroutine(a0) end
-  elif (name == "to_coroutine"): fn(a0, a1, a2, n, value, env): to_coroutine(a0) end
-  elif (name == "collect"): fn(a0, a1, a2, n, value, env): collect(a0) end
-  elif (name == "stream_range"): fn(a0, a1, a2, n, value, env):
-    if (n == 2): stream_range(a0, a1) else: stream_range(a0, a1, a2)
-  end
-  elif (name == "iterables"): fn(a0, a1, a2, n, value, env): iterables(a0) end
-  # 2-arity: `x | take(n)` (self as 1st arg) and `take(x, n)` (both explicit) both work.
-  elif (name == "send"): fn(a0, a1, a2, n, value, env):
-    if (n == 2): send(a0, a1) else: send(value, a0)
-  end
-  elif (name == "take"): fn(a0, a1, a2, n, value, env):
-    if (n == 2): take(a0, a1) else: take(value, a0)
-  end
-  elif (name == "skip"): fn(a0, a1, a2, n, value, env):
-    if (n == 2): skip(a0, a1) else: skip(value, a0)
-  end
-  elif (name == "take_while"): fn(a0, a1, a2, n, value, env):
-    let arr = if (n == 2): a0 else: value
-    | let f = if (n == 2): a1 else: a0
-    | take_while(arr, fn(item): _apply1(f, item, env) end)
-  end
-  elif (name == "skip_while"): fn(a0, a1, a2, n, value, env):
-    let arr = if (n == 2): a0 else: value
-    | let f = if (n == 2): a1 else: a0
-    | skip_while(arr, fn(item): _apply1(f, item, env) end)
-  end
-
-  # Higher-order collection functions (a1 must be a fn closure)
-  elif (name == "map"): fn(a0, a1, a2, n, value, env): _builtin_map(a0, a1, env) end
-  elif (name == "filter"): fn(a0, a1, a2, n, value, env): _builtin_filter(a0, a1, env) end
-  elif (name == "flat_map"): fn(a0, a1, a2, n, value, env): flat_map(a0, fn(item): _apply1(a1, item, env) end) end
-  elif (name == "sort_by"): fn(a0, a1, a2, n, value, env): sort_by(a0, fn(item): _apply1(a1, item, env) end) end
-  elif (name == "group_by"): fn(a0, a1, a2, n, value, env): group_by(a0, fn(item): _apply1(a1, item, env) end) end
-  elif (name == "fold"): fn(a0, a1, a2, n, value, env): _fold(a0, a1, a2, env) end
-  elif (name == "each"): fn(a0, a1, a2, n, value, env): each(a0, fn(item): _apply1(a1, item, env) end) end
-  elif (name == "any"): fn(a0, a1, a2, n, value, env): any(a0, fn(item): _apply1(a1, item, env) end) end
-  elif (name == "all"): fn(a0, a1, a2, n, value, env): all(a0, fn(item): _apply1(a1, item, env) end) end
-
-  # Array mutation helpers
-  elif (name == "get"): fn(a0, a1, a2, n, value, env): get(a0, a1) end
-  elif (name == "push"): fn(a0, a1, a2, n, value, env): a0 + [a1] end
-  elif (name == "pop"): fn(a0, a1, a2, n, value, env): a0[0:len(a0) - 1] end
-
-  # String operations
-  elif (name == "contains"): fn(a0, a1, a2, n, value, env): contains(a0, a1) end
-  # `join(sep)`, `head(n)` and `tail(n)` take the piped array as receiver; an
-  # array argument keeps the explicit form, where the separator or count is
-  # optional.
-  elif (name == "join"): fn(a0, a1, a2, n, value, env):
-    if (n == 1 && is_array(value) && !is_array(a0)): join(value, a0)
-    else: join(a0, if (a1 == None): "" else: a1)
-  end
-  elif (name == "upper"): fn(a0, a1, a2, n, value, env): upcase(a0) end
-  elif (name == "lower"): fn(a0, a1, a2, n, value, env): downcase(a0) end
-
-  # Math
-  elif (name == "min"): fn(a0, a1, a2, n, value, env):
-    if (n == 1): first(sort(a0)) else: min(a0, a1)
-  end
-  elif (name == "max"): fn(a0, a1, a2, n, value, env):
-    if (n == 1): last(sort(a0)) else: max(a0, a1)
-  end
-  elif (name == "log"): fn(a0, a1, a2, n, value, env): ln(a0) end
-
-  # Node / markdown operations
-  # select(v, cond): v when cond is truthy, else None (`v | select(cond)`).
-  elif (name == "select"): fn(a0, a1, a2, n, value, env): if (a1): a0 else: None end
-
-  # Markdown construction and moku-compatible formatting filters.  The
-  # short names take their value from the pipeline (`title | h1`), while the
-  # `to_*` names retain mq's explicit-argument API.
-  elif (name == "h1"): fn(a0, a1, a2, n, value, env): to_h(a0, 1) end
-  elif (name == "h2"): fn(a0, a1, a2, n, value, env): to_h(a0, 2) end
-  elif (name == "h3"): fn(a0, a1, a2, n, value, env): to_h(a0, 3) end
-  elif (name == "h4"): fn(a0, a1, a2, n, value, env): to_h(a0, 4) end
-  elif (name == "h5"): fn(a0, a1, a2, n, value, env): to_h(a0, 5) end
-  elif (name == "h6"): fn(a0, a1, a2, n, value, env): to_h(a0, 6) end
-  elif (name == "blockquote"): fn(a0, a1, a2, n, value, env): to_blockquote(a0) end
-  elif (name == "bold"): fn(a0, a1, a2, n, value, env): to_strong(a0) end
-  elif (name == "italic"): fn(a0, a1, a2, n, value, env): to_em(a0) end
-  elif (name == "strike"): fn(a0, a1, a2, n, value, env): to_delete(a0) end
-  elif (name == "code_inline"): fn(a0, a1, a2, n, value, env): to_code_inline(a0) end
-  elif (name == "code"): fn(a0, a1, a2, n, value, env): to_code(value, a0) end
-  elif (name == "wikilink"): fn(a0, a1, a2, n, value, env): _wikilink(a0) end
-  elif (name == "yaml_property"): fn(a0, a1, a2, n, value, env): _yaml_property(value, a0) end
-
-  # Control
-  elif (name == "debug"): fn(a0, a1, a2, n, value, env): debug(a0) end
-  elif (name == "env"): fn(a0, a1, a2, n, value, env): env end
-  elif (name == "accumulate"): fn(a0, a1, a2, n, value, env): if (n >= 3): accumulate(a0, a1, _hf(a2, env, 2)) elif (n == 2): accumulate(a0, a1) else: accumulate(a0) end
-  elif (name == "arrays"): fn(a0, a1, a2, n, value, env): arrays(a0) end
-  elif (name == "between"): fn(a0, a1, a2, n, value, env): if (n >= 3): between(a0, a1, a2) elif (n == 2): between(a0, a1) else: between(a0) end
-  elif (name == "booleans"): fn(a0, a1, a2, n, value, env): booleans(a0) end
-  elif (name == "bsearch"): fn(a0, a1, a2, n, value, env): if (n >= 2): bsearch(a0, a1) else: bsearch(a0) end
-  elif (name == "bytes"): fn(a0, a1, a2, n, value, env): bytes(a0) end
-  elif (name == "center"): fn(a0, a1, a2, n, value, env): if (n >= 3): center(a0, a1, a2) elif (n == 2): center(a0, a1) else: center(a0) end
-  elif (name == "chars"): fn(a0, a1, a2, n, value, env): chars(a0) end
-  elif (name == "chomp"): fn(a0, a1, a2, n, value, env): chomp(a0) end
-  elif (name == "chunk_by"): fn(a0, a1, a2, n, value, env): if (n >= 2): chunk_by(a0, _hf(a1, env, 1)) else: chunk_by(a0) end
-  elif (name == "chunks"): fn(a0, a1, a2, n, value, env): if (n >= 2): chunks(a0, a1) else: chunks(a0) end
-  elif (name == "clamp"): fn(a0, a1, a2, n, value, env): if (n >= 3): clamp(a0, a1, a2) elif (n == 2): clamp(a0, a1) else: clamp(a0) end
-  elif (name == "combinations"): fn(a0, a1, a2, n, value, env): combinations(a0) end
-  elif (name == "common_indent"): fn(a0, a1, a2, n, value, env): common_indent(a0) end
-  elif (name == "compact_map"): fn(a0, a1, a2, n, value, env): if (n >= 2): compact_map(a0, _hf(a1, env, 1)) else: compact_map(a0) end
-  elif (name == "count_by"): fn(a0, a1, a2, n, value, env): if (n >= 2): count_by(a0, _hf(a1, env, 1)) else: count_by(a0) end
-  elif (name == "count_substr"): fn(a0, a1, a2, n, value, env): if (n >= 2): count_substr(a0, a1) else: count_substr(a0) end
-  elif (name == "html::html_parse"): fn(a0, a1, a2, n, value, env): html::html_parse(a0) end
-  elif (name == "html::html_stringify"): fn(a0, a1, a2, n, value, env): html::html_stringify(a0) end
-  elif (name == "html::html_find_all"): fn(a0, a1, a2, n, value, env): html::html_find_all(a0, a1) end
-  elif (name == "html::html_find"): fn(a0, a1, a2, n, value, env): html::html_find(a0, a1) end
-  elif (name == "html::html_attr"): fn(a0, a1, a2, n, value, env): html::html_attr(a0, a1) end
-  elif (name == "html::html_text"): fn(a0, a1, a2, n, value, env): html::html_text(a0) end
-  elif (name == "html::html_to_json"): fn(a0, a1, a2, n, value, env): html::html_to_json(a0) end
-  elif (name == "html::html_select"): fn(a0, a1, a2, n, value, env): html::html_select(a0, a1) end
-  elif (name == "cumavg"): fn(a0, a1, a2, n, value, env): cumavg(a0) end
-  elif (name == "cumsum"): fn(a0, a1, a2, n, value, env): cumsum(a0) end
-  elif (name == "date_add"): fn(a0, a1, a2, n, value, env): if (n >= 3): date_add(a0, a1, a2) elif (n == 2): date_add(a0, a1) else: date_add(a0) end
-  elif (name == "date_diff"): fn(a0, a1, a2, n, value, env): if (n >= 3): date_diff(a0, a1, a2) elif (n == 2): date_diff(a0, a1) else: date_diff(a0) end
-  elif (name == "dedent"): fn(a0, a1, a2, n, value, env): dedent(a0) end
-  elif (name == "del_path"): fn(a0, a1, a2, n, value, env): if (n >= 2): del_path(a0, a1) else: del_path(a0) end
-  elif (name == "del_paths"): fn(a0, a1, a2, n, value, env): if (n >= 2): del_paths(a0, a1) else: del_paths(a0) end
-  elif (name == "demote_heading"): fn(a0, a1, a2, n, value, env): demote_heading(a0) end
-  elif (name == "describe"): fn(a0, a1, a2, n, value, env): describe(a0) end
-  elif (name == "dicts"): fn(a0, a1, a2, n, value, env): dicts(a0) end
-  elif (name == "difference"): fn(a0, a1, a2, n, value, env): if (n >= 2): difference(a0, a1) else: difference(a0) end
-  elif (name == "eq"): fn(a0, a1, a2, n, value, env): if (n >= 2): eq(a0, a1) else: eq(a0) end
-  elif (name == "fill"): fn(a0, a1, a2, n, value, env): if (n >= 2): fill(a0, a1) else: fill(a0) end
-  elif (name == "find"): fn(a0, a1, a2, n, value, env): if (n >= 2): find(a0, _hf(a1, env, 1)) else: find(a0) end
-  elif (name == "find_index"): fn(a0, a1, a2, n, value, env): if (n >= 2): find_index(a0, _hf(a1, env, 1)) else: find_index(a0) end
-  elif (name == "flip"): fn(a0, a1, a2, n, value, env): if (n >= 3): flip(_hf(a0, env, 2), a1, a2) elif (n == 2): flip(_hf(a0, env, 2), a1) else: flip(_hf(a0, env, 2)) end
-  elif (name == "fold_while"): fn(a0, a1, a2, n, value, env): if (n >= 3): fold_while(a0, a1, _hf(a2, env, 2)) elif (n == 2): fold_while(a0, a1) else: fold_while(a0) end
-  elif (name == "frequencies_by"): fn(a0, a1, a2, n, value, env): if (n >= 2): frequencies_by(a0, _hf(a1, env, 1)) else: frequencies_by(a0) end
-  elif (name == "from_entries"): fn(a0, a1, a2, n, value, env): from_entries(a0) end
-  elif (name == "frontmatter"): fn(a0, a1, a2, n, value, env): frontmatter(a0) end
-  elif (name == "gcd"): fn(a0, a1, a2, n, value, env): if (n >= 2): gcd(a0, a1) else: gcd(a0) end
-  elif (name == "geomean"): fn(a0, a1, a2, n, value, env): geomean(a0) end
-  elif (name == "get_or"): fn(a0, a1, a2, n, value, env): if (n >= 3): get_or(a0, a1, a2) elif (n == 2): get_or(a0, a1) else: get_or(a0) end
-  elif (name == "get_path"): fn(a0, a1, a2, n, value, env): if (n >= 2): get_path(a0, a1) else: get_path(a0) end
-  elif (name == "gt"): fn(a0, a1, a2, n, value, env): if (n >= 2): gt(a0, a1) else: gt(a0) end
-  elif (name == "gte"): fn(a0, a1, a2, n, value, env): if (n >= 2): gte(a0, a1) else: gte(a0) end
-  elif (name == "histogram"): fn(a0, a1, a2, n, value, env): if (n >= 2): histogram(a0, a1) else: histogram(a0) end
-  elif (name == "human_bytes"): fn(a0, a1, a2, n, value, env): human_bytes(a0) end
-  elif (name == "human_size"): fn(a0, a1, a2, n, value, env): human_size(a0) end
-  elif (name == "identity"): fn(a0, a1, a2, n, value, env): identity(a0) end
-  elif (name == "indent"): fn(a0, a1, a2, n, value, env): if (n >= 2): indent(a0, a1) else: indent(a0) end
-  elif (name == "index_by"): fn(a0, a1, a2, n, value, env): if (n >= 2): index_by(a0, _hf(a1, env, 1)) else: index_by(a0) end
-  elif (name == "insert"): fn(a0, a1, a2, n, value, env): if (n >= 3): insert(a0, a1, a2) elif (n == 2): insert(a0, a1) else: insert(a0) end
-  elif (name == "inspect"): fn(a0, a1, a2, n, value, env): inspect(a0) end
-  elif (name == "interleave"): fn(a0, a1, a2, n, value, env): if (n >= 2): interleave(a0, a1) else: interleave(a0) end
-  elif (name == "interpose"): fn(a0, a1, a2, n, value, env): if (n >= 2): interpose(a0, a1) else: interpose(a0) end
-  elif (name == "intersection"): fn(a0, a1, a2, n, value, env): if (n >= 2): intersection(a0, a1) else: intersection(a0) end
-  elif (name == "invert"): fn(a0, a1, a2, n, value, env): invert(a0) end
-  elif (name == "is_alnum"): fn(a0, a1, a2, n, value, env): is_alnum(a0) end
-  elif (name == "is_alpha"): fn(a0, a1, a2, n, value, env): is_alpha(a0) end
-  elif (name == "is_ascii"): fn(a0, a1, a2, n, value, env): is_ascii(a0) end
-  elif (name == "is_blank"): fn(a0, a1, a2, n, value, env): is_blank(a0) end
-  elif (name == "is_bytes"): fn(a0, a1, a2, n, value, env): is_bytes(a0) end
-  elif (name == "is_callout"): fn(a0, a1, a2, n, value, env): is_callout(a0) end
-  elif (name == "is_digit"): fn(a0, a1, a2, n, value, env): is_digit(a0) end
-  elif (name == "is_em"): fn(a0, a1, a2, n, value, env): is_em(a0) end
-  elif (name == "is_h_level"): fn(a0, a1, a2, n, value, env): if (n >= 2): is_h_level(a0, a1) else: is_h_level(a0) end
-  elif (name == "is_integer"): fn(a0, a1, a2, n, value, env): is_integer(a0) end
-  elif (name == "is_lower"): fn(a0, a1, a2, n, value, env): is_lower(a0) end
-  elif (name == "is_markdown"): fn(a0, a1, a2, n, value, env): is_markdown(a0) end
-  elif (name == "is_mdx"): fn(a0, a1, a2, n, value, env): is_mdx(a0) end
-  elif (name == "is_mdx_flow_expression"): fn(a0, a1, a2, n, value, env): is_mdx_flow_expression(a0) end
-  elif (name == "is_mdx_js_esm"): fn(a0, a1, a2, n, value, env): is_mdx_js_esm(a0) end
-  elif (name == "is_mdx_jsx_flow_element"): fn(a0, a1, a2, n, value, env): is_mdx_jsx_flow_element(a0) end
-  elif (name == "is_mdx_jsx_text_element"): fn(a0, a1, a2, n, value, env): is_mdx_jsx_text_element(a0) end
-  elif (name == "is_mdx_text_expression"): fn(a0, a1, a2, n, value, env): is_mdx_text_expression(a0) end
-  elif (name == "is_space"): fn(a0, a1, a2, n, value, env): is_space(a0) end
-  elif (name == "is_text"): fn(a0, a1, a2, n, value, env): is_text(a0) end
-  elif (name == "is_toml"): fn(a0, a1, a2, n, value, env): is_toml(a0) end
-  elif (name == "is_upper"): fn(a0, a1, a2, n, value, env): is_upper(a0) end
-  elif (name == "is_yaml"): fn(a0, a1, a2, n, value, env): is_yaml(a0) end
-  elif (name == "lcm"): fn(a0, a1, a2, n, value, env): if (n >= 2): lcm(a0, a1) else: lcm(a0) end
-  elif (name == "leaf_entries"): fn(a0, a1, a2, n, value, env): leaf_entries(a0) end
-  elif (name == "lines"): fn(a0, a1, a2, n, value, env): lines(a0) end
-  elif (name == "lpad"): fn(a0, a1, a2, n, value, env): if (n >= 3): lpad(a0, a1, a2) elif (n == 2): lpad(a0, a1) else: lpad(a0) end
-  elif (name == "lt"): fn(a0, a1, a2, n, value, env): if (n >= 2): lt(a0, a1) else: lt(a0) end
-  elif (name == "lte"): fn(a0, a1, a2, n, value, env): if (n >= 2): lte(a0, a1) else: lte(a0) end
-  elif (name == "ltrimstr"): fn(a0, a1, a2, n, value, env): if (n >= 2): ltrimstr(a0, a1) else: ltrimstr(a0) end
-  elif (name == "map_values"): fn(a0, a1, a2, n, value, env): if (n >= 2): map_values(a0, _hf(a1, env, 1)) else: map_values(a0) end
-  elif (name == "map_while"): fn(a0, a1, a2, n, value, env): if (n >= 2): map_while(a0, _hf(a1, env, 1)) else: map_while(a0) end
-  elif (name == "markdowns"): fn(a0, a1, a2, n, value, env): markdowns(a0) end
-  elif (name == "max_by"): fn(a0, a1, a2, n, value, env): if (n >= 2): max_by(a0, _hf(a1, env, 1)) else: max_by(a0) end
-  elif (name == "mean"): fn(a0, a1, a2, n, value, env): mean(a0) end
-  elif (name == "median"): fn(a0, a1, a2, n, value, env): median(a0) end
-  elif (name == "merge_defaults"): fn(a0, a1, a2, n, value, env): if (n >= 2): merge_defaults(a0, a1) else: merge_defaults(a0) end
-  elif (name == "merge_with"): fn(a0, a1, a2, n, value, env): if (n >= 3): merge_with(a0, a1, _hf(a2, env, 1)) elif (n == 2): merge_with(a0, a1) else: merge_with(a0) end
-  elif (name == "min_by"): fn(a0, a1, a2, n, value, env): if (n >= 2): min_by(a0, _hf(a1, env, 1)) else: min_by(a0) end
-  elif (name == "mode"): fn(a0, a1, a2, n, value, env): mode(a0) end
-  elif (name == "ne"): fn(a0, a1, a2, n, value, env): if (n >= 2): ne(a0, a1) else: ne(a0) end
-  elif (name == "ngram"): fn(a0, a1, a2, n, value, env): if (n >= 2): ngram(a0, a1) else: ngram(a0) end
-  elif (name == "nones"): fn(a0, a1, a2, n, value, env): nones(a0) end
-  elif (name == "normalize_newlines"): fn(a0, a1, a2, n, value, env): if (n >= 2): normalize_newlines(a0, a1) else: normalize_newlines(a0) end
-  elif (name == "numbers"): fn(a0, a1, a2, n, value, env): numbers(a0) end
-  elif (name == "omit"): fn(a0, a1, a2, n, value, env): if (n >= 2): omit(a0, a1) else: omit(a0) end
-  elif (name == "partition"): fn(a0, a1, a2, n, value, env): if (n >= 2): partition(a0, _hf(a1, env, 1)) else: partition(a0) end
-  elif (name == "paths"): fn(a0, a1, a2, n, value, env): paths(a0) end
-  elif (name == "percentile"): fn(a0, a1, a2, n, value, env): if (n >= 2): percentile(a0, a1) else: percentile(a0) end
-  elif (name == "pick"): fn(a0, a1, a2, n, value, env): if (n >= 2): pick(a0, a1) else: pick(a0) end
-  elif (name == "pluck"): fn(a0, a1, a2, n, value, env): if (n >= 2): pluck(a0, a1) else: pluck(a0) end
-  elif (name == "product"): fn(a0, a1, a2, n, value, env): product(a0) end
-  elif (name == "promote_heading"): fn(a0, a1, a2, n, value, env): promote_heading(a0) end
-  elif (name == "rand"): fn(a0, a1, a2, n, value, env): if (n >= 1): rand(a0) else: rand() end
-  elif (name == "rand_int"): fn(a0, a1, a2, n, value, env): if (n >= 3): rand_int(a0, a1, a2) elif (n == 2): rand_int(a0, a1) else: rand_int(a0) end
-  elif (name == "random_string"): fn(a0, a1, a2, n, value, env): if (n >= 3): random_string(a0, a1, a2) elif (n == 2): random_string(a0, a1) else: random_string(a0) end
-  elif (name == "redact"): fn(a0, a1, a2, n, value, env): if (n >= 2): redact(a0, a1) else: redact(a0) end
-  elif (name == "regex_replace"): fn(a0, a1, a2, n, value, env): if (n >= 3): regex_replace(a0, a1, _hf(a2, env, 1)) elif (n == 2): regex_replace(a0, a1) else: regex_replace(a0) end
-  elif (name == "reject"): fn(a0, a1, a2, n, value, env): if (n >= 2): reject(a0, _hf(a1, env, 1)) else: reject(a0) end
-  elif (name == "remove_chars"): fn(a0, a1, a2, n, value, env): if (n >= 2): remove_chars(a0, a1) else: remove_chars(a0) end
-  elif (name == "replace_prose"): fn(a0, a1, a2, n, value, env): if (n >= 3): replace_prose(a0, a1, a2) elif (n == 2): replace_prose(a0, a1) else: replace_prose(a0) end
-  elif (name == "rpad"): fn(a0, a1, a2, n, value, env): if (n >= 3): rpad(a0, a1, a2) elif (n == 2): rpad(a0, a1) else: rpad(a0) end
-  elif (name == "rsplit_once"): fn(a0, a1, a2, n, value, env): if (n >= 2): rsplit_once(a0, a1) else: rsplit_once(a0) end
-  elif (name == "rtrimstr"): fn(a0, a1, a2, n, value, env): if (n >= 2): rtrimstr(a0, a1) else: rtrimstr(a0) end
-  elif (name == "safe_filename"): fn(a0, a1, a2, n, value, env): if (n >= 2): safe_filename(a0, a1) else: safe_filename(a0) end
-  elif (name == "sample"): fn(a0, a1, a2, n, value, env): if (n >= 3): sample(a0, a1, a2) elif (n == 2): sample(a0, a1) else: sample(a0) end
-  elif (name == "scalars"): fn(a0, a1, a2, n, value, env): scalars(a0) end
-  elif (name == "second"): fn(a0, a1, a2, n, value, env): second(a0) end
-  elif (name == "set_path"): fn(a0, a1, a2, n, value, env): if (n >= 3): set_path(a0, a1, a2) elif (n == 2): set_path(a0, a1) else: set_path(a0) end
-  elif (name == "shell_quote"): fn(a0, a1, a2, n, value, env): shell_quote(a0) end
-  elif (name == "slice"): fn(a0, a1, a2, n, value, env): if (n >= 3): slice(a0, a1, a2) elif (n == 2): slice(a0, a1) else: slice(a0) end
-  elif (name == "slugify"): fn(a0, a1, a2, n, value, env): if (n >= 2): slugify(a0, a1) else: slugify(a0) end
-  elif (name == "sort_natural"): fn(a0, a1, a2, n, value, env): sort_natural(a0) end
-  elif (name == "split_once"): fn(a0, a1, a2, n, value, env): if (n >= 2): split_once(a0, a1) else: split_once(a0) end
-  elif (name == "squeeze_whitespace"): fn(a0, a1, a2, n, value, env): squeeze_whitespace(a0) end
-  elif (name == "stats_by"): fn(a0, a1, a2, n, value, env): if (n >= 4): error("Invalid number of arguments in \"stats_by\"") else: if (n >= 3): stats_by(a0, _hf(a1, env, 1), _hf(a2, env, 1)) elif (n == 2): stats_by(a0, _hf(a1, env, 1)) else: stats_by(a0) end
-  elif (name == "stddev"): fn(a0, a1, a2, n, value, env): stddev(a0) end
-  elif (name == "strings"): fn(a0, a1, a2, n, value, env): strings(a0) end
-  elif (name == "strip_ansi"): fn(a0, a1, a2, n, value, env): strip_ansi(a0) end
-  elif (name == "sum"): fn(a0, a1, a2, n, value, env): sum(a0) end
-  elif (name == "sum_by"): fn(a0, a1, a2, n, value, env): if (n >= 2): sum_by(a0, _hf(a1, env, 1)) else: sum_by(a0) end
-  elif (name == "tally"): fn(a0, a1, a2, n, value, env): tally(a0) end
-  elif (name == "tap"): fn(a0, a1, a2, n, value, env): if (n >= 2): tap(a0, _hf(a1, env, 1)) else: tap(a0) end
-  elif (name == "to_callout"): fn(a0, a1, a2, n, value, env): if (n >= 3): to_callout(a0, a1, a2) elif (n == 2): to_callout(a0, a1) else: to_callout(a0) end
-  elif (name == "to_date_iso8601"): fn(a0, a1, a2, n, value, env): to_date_iso8601(a0) end
-  elif (name == "to_definition"): fn(a0, a1, a2, n, value, env): if (n >= 3): to_definition(a0, a1, a2) elif (n == 2): to_definition(a0, a1) else: to_definition(a0) end
-  elif (name == "to_image"): fn(a0, a1, a2, n, value, env): if (n >= 3): to_image(a0, a1, a2) elif (n == 2): to_image(a0, a1) else: to_image(a0) end
-  elif (name == "to_link"): fn(a0, a1, a2, n, value, env): if (n >= 3): to_link(a0, a1, a2) elif (n == 2): to_link(a0, a1) else: to_link(a0) end
-  elif (name == "to_md_table_cell"): fn(a0, a1, a2, n, value, env): if (n >= 3): to_md_table_cell(a0, a1, a2) elif (n == 2): to_md_table_cell(a0, a1) else: to_md_table_cell(a0) end
-  elif (name == "to_number_or"): fn(a0, a1, a2, n, value, env): if (n >= 2): to_number_or(a0, a1) else: to_number_or(a0) end
-  elif (name == "token_compress"): fn(a0, a1, a2, n, value, env): if (n >= 3): token_compress(a0, a1, a2) elif (n == 2): token_compress(a0, a1) else: token_compress(a0) end
-  elif (name == "top_by"): fn(a0, a1, a2, n, value, env): if (n >= 4): error("Invalid number of arguments in \"top_by\"") else: if (n >= 3): top_by(a0, _hf(a1, env, 1), a2) elif (n == 2): top_by(a0, _hf(a1, env, 1)) else: top_by(a0) end
-  elif (name == "translate"): fn(a0, a1, a2, n, value, env): if (n >= 3): translate(a0, a1, a2) elif (n == 2): translate(a0, a1) else: translate(a0) end
-  elif (name == "transpose"): fn(a0, a1, a2, n, value, env): transpose(a0) end
-  elif (name == "truncate"): fn(a0, a1, a2, n, value, env): if (n >= 3): truncate(a0, a1, a2) elif (n == 2): truncate(a0, a1) else: truncate(a0) end
-  elif (name == "union"): fn(a0, a1, a2, n, value, env): if (n >= 2): union(a0, a1) else: union(a0) end
-  elif (name == "uniq"): fn(a0, a1, a2, n, value, env): uniq(a0) end
-  elif (name == "unique_by"): fn(a0, a1, a2, n, value, env): if (n >= 2): unique_by(a0, _hf(a1, env, 1)) else: unique_by(a0) end
-  elif (name == "unlines"): fn(a0, a1, a2, n, value, env): unlines(a0) end
-  elif (name == "unzip"): fn(a0, a1, a2, n, value, env): unzip(a0) end
-  elif (name == "update_path"): fn(a0, a1, a2, n, value, env): if (n >= 3): update_path(a0, a1, _hf(a2, env, 1)) elif (n == 2): update_path(a0, a1) else: update_path(a0) end
-  elif (name == "variance"): fn(a0, a1, a2, n, value, env): variance(a0) end
-  elif (name == "walk"): fn(a0, a1, a2, n, value, env): if (n >= 2): walk(a0, _hf(a1, env, 1)) else: walk(a0) end
-  elif (name == "with_entries"): fn(a0, a1, a2, n, value, env): if (n >= 2): with_entries(a0, _hf(a1, env, 1)) else: with_entries(a0) end
-  elif (name == "words"): fn(a0, a1, a2, n, value, env): words(a0) end
-  elif (name == "zfill"): fn(a0, a1, a2, n, value, env): if (n >= 2): zfill(a0, a1) else: zfill(a0) end
-  else: None
-end
-|
-
-# Host selectors without an interpreter-specific implementation.
-def _host_selector(name):
-  if (false): None
-  elif (name == "text"): fn(node): node | .text end
-  elif (name == "align"): fn(node): node | .align end
-  elif (name == "alt"): fn(node): node | .alt end
-  elif (name == "break"): fn(node): node | .break end
-  elif (name == "callout"): fn(node): node | .callout end
-  elif (name == "checked"): fn(node): node | .checked end
-  elif (name == "children"): fn(node): node | .children end
-  elif (name == "code_inline"): fn(node): node | .code_inline end
-  elif (name == "column"): fn(node): node | .column end
-  elif (name == "delete"): fn(node): node | .delete end
-  elif (name == "depth"): fn(node): node | .depth end
-  elif (name == "done"): fn(node): node | .done end
-  elif (name == "embed"): fn(node): node | .embed end
-  elif (name == "emphasis"): fn(node): node | .emphasis end
-  elif (name == "end_line"): fn(node): node | .end_line end
-  elif (name == "fence"): fn(node): node | .fence end
-  elif (name == "footnote"): fn(node): node | .footnote end
-  elif (name == "footnote_ref"): fn(node): node | .footnote_ref end
-  elif (name == "heading"): fn(node): node | .heading end
-  elif (name == "horizontal_rule"): fn(node): node | .horizontal_rule end
-  elif (name == "ident"): fn(node): node | .ident end
-  elif (name == "image"): fn(node): node | .image end
-  elif (name == "image_ref"): fn(node): node | .image_ref end
-  elif (name == "index"): fn(node): node | .index end
-  elif (name == "inline_math"): fn(node): node | .inline_math end
-  elif (name == "kind"): fn(node): node | .kind end
-  elif (name == "label"): fn(node): node | .label end
-  elif (name == "lang"): fn(node): node | .lang end
-  elif (name == "level"): fn(node): node | .level end
-  elif (name == "line"): fn(node): node | .line end
-  elif (name == "link"): fn(node): node | .link end
-  elif (name == "link_ref"): fn(node): node | .link_ref end
-  elif (name == "math"): fn(node): node | .math end
-  elif (name == "math_inline"): fn(node): node | .math_inline end
-  elif (name == "mdx_flow_expression"): fn(node): node | .mdx_flow_expression end
-  elif (name == "mdx_js_esm"): fn(node): node | .mdx_js_esm end
-  elif (name == "mdx_jsx_flow_element"): fn(node): node | .mdx_jsx_flow_element end
-  elif (name == "mdx_jsx_text_element"): fn(node): node | .mdx_jsx_text_element end
-  elif (name == "mdx_text_expression"): fn(node): node | .mdx_text_expression end
-  elif (name == "meta"): fn(node): node | .meta end
-  elif (name == "name"): fn(node): node | .name end
-  elif (name == "ordered"): fn(node): node | .ordered end
-  elif (name == "row"): fn(node): node | .row end
-  elif (name == "strong"): fn(node): node | .strong end
-  elif (name == "task"): fn(node): node | .task end
-  elif (name == "title"): fn(node): node | .title end
-  elif (name == "todo"): fn(node): node | .todo end
-  elif (name == "toml"): fn(node): node | .toml end
-  elif (name == "url"): fn(node): node | .url end
-  elif (name == "value"): fn(node): node | .value end
-  elif (name == "values"): fn(node): node | .values end
-  elif (name == "wikilink"): fn(node): node | .wikilink end
-  elif (name == "yaml"): fn(node): node | .yaml end
-  else: None
-end
-|
-
-# The implementation of a built-in as `fn(a0, a1, a2, n, value, env)`, or None.
-# a0 is the current value when there are no arguments, a1 and a2 are None when
-# missing, n is the argument count. Callers look a name up once, when they are
-# compiled, and only the closure that wraps the built-in is created.
-def _builtin_lookup(name):
-  let f1 = _DIRECT1[name]
-  | let f2 = if (f1 == None): _DIRECT2[name] else: None
-  | let f3 = if (f1 == None && f2 == None): _DIRECT3[name] else: None
-  | let fn2 = if (f1 == None && f2 == None && f3 == None): _DIRECT_N2[name] else: None
-  | let f0 = if (f1 == None && f2 == None && f3 == None && fn2 == None): _DIRECT0[name] else: None
-  | if (f1 != None): fn(a0, a1, a2, n, value, env): f1(a0) end
-    elif (f2 != None): fn(a0, a1, a2, n, value, env): f2(a0, a1) end
-    elif (f3 != None): fn(a0, a1, a2, n, value, env): f3(a0, a1, a2) end
-    elif (fn2 != None): fn(a0, a1, a2, n, value, env): if (n >= 2): fn2(a0, a1) else: fn2(a0) end
-    elif (f0 != None): fn(a0, a1, a2, n, value, env): f0() end
-    elif (_SPECIAL[name] == true): _special_builtin(name)
-    else: None
-end
-# Built-ins whose first argument is the receiver and that always take exactly
-# this many arguments. Called with one fewer, as in `xs | map(f)`, the call's
-# value is filled in as the first argument. Built-ins with optional arguments
-# or their own handling of a missing receiver (`take`, `join`, `head`, `to_h`,
-# `to_code`, ...) are not listed.
-| let _RECEIVER_ARITY = {
-  "map": 2, "filter": 2, "flat_map": 2, "sort_by": 2, "group_by": 2,
-  "each": 2, "any": 2, "all": 2, "split": 2, "contains": 2,
-  "starts_with": 2, "ends_with": 2, "regex_match": 2, "get": 2, "del": 2,
-  "push": 2, "attr": 2, "zip": 2, "select": 2,
-  "fold": 3, "replace": 3, "gsub": 3, "set": 3, "set_attr": 3
-}
-|
-
-# ── built-ins delegated to the host ─────────────────────────────────────────────
-#
-# These built-ins have no interpreter-specific behavior, so each one hands its
-# arguments to the host function of the same name. The table is derived from the
-# signatures `mq help <name>` prints. Functions that reach outside the query
-# (files, network, processes, standard input, exit) are deliberately absent, as
-# are those that return or take a variable number of functions.
-# An mqmq function value passed as an argument is wrapped by _hf so the host can
-# call it.
-
-# A host function standing in for an mqmq function value (anything else is
-# passed through). A user function takes as many arguments as it declares; a
-# built-in used as a value takes `hint`, the number the host calls it with.
-def _hf(f, env, hint):
-  if (is_dict(f) && has(f, "kind") && f[:kind] == "fn") do
-      let builtin = has(f, "body") && is_dict(f[:body]) && f[:body][:kind] == "builtin"
-      | let k = if (builtin): hint else: len(f[:params])
-      | if (k >= 3): fn(a, b, c): _call_user_fn(f, [a, b, c], None, env) end
-        elif (k == 2): fn(a, b): _apply2(f, a, b, env) end
-        else: fn(a): _apply1(f, a, env) end
-    end
-  else: f
-end
-
-| let _EXT_RECEIVER_ARITY = {
-  "hmac_sha256": 2, "hmac_sha512": 2, "regex_match_info": 2,
-  "accumulate": 3, "add": 2, "and": 2, "atan2": 2, "band": 2, "between": 3, "bor": 2, "bsearch": 2,
-  "capture": 2, "center": 2, "chunk_by": 2, "chunks": 2, "clamp": 3, "coalesce": 2,
-  "compact_map": 2, "convert": 2, "count_by": 2, "count_substr": 2,
-  "date_add": 3, "date_diff": 3, "date_relative": 2, "decode": 2, "del_path": 2,
-  "del_paths": 2, "difference": 2, "div": 2, "encode": 2, "eq": 2, "fill": 2, "find": 2,
-  "find_index": 2, "flip": 3, "fold_while": 3, "frequencies_by": 2, "gcd": 2, "get_or": 3,
-  "get_path": 2, "glob_match": 2, "gt": 2, "gte": 2, "has": 2, "hypot": 2, "indent": 2, "index": 2,
-  "index_by": 2, "indices": 2, "insert": 3, "interleave": 2, "interpose": 2, "intersection": 2,
-  "is_h_level": 2, "is_not_regex_match": 2, "is_regex_match": 2, "lcm": 2, "lpad": 2, "lt": 2,
-  "lte": 2, "ltrimstr": 2, "map_values": 2, "map_while": 2, "markdown_escape": 2, "max_by": 2,
-  "merge_defaults": 2, "merge_with": 3, "min_by": 2, "mod": 2, "mul": 2, "ne": 2, "ngram": 2,
-  "normalize_newlines": 2, "omit": 2, "or": 2, "pack": 2, "partition": 2, "path_join": 2,
-  "percentile": 2, "pick": 2, "pluck": 2, "rand_int": 2, "random_string": 2, "redact": 2,
-  "regex_replace": 3, "reject": 2, "remove_chars": 2, "repeat": 2, "replace_prose": 3, "rindex": 2,
-  "rpad": 2, "rsplit_once": 2, "rtrimstr": 2, "sample": 2, "scan": 2, "set_check": 2,
-  "set_children": 2, "set_code_block_lang": 2, "set_list_ordered": 2, "set_path": 3, "set_ref": 2,
-  "shift_left": 2, "shift_right": 2, "slice": 3, "split_once": 2, "split_records": 2,
-  "stats_by": 3, "strftime": 2, "strptime": 2, "sub": 2, "sum_by": 2, "tap": 2, "to_callout": 3,
-  "to_date": 2, "to_definition": 3, "to_footnote": 2, "to_image": 3, "to_link": 3,
-  "to_md_table_cell": 3, "to_number_or": 2, "token_compress": 2, "top_by": 3, "translate": 3,
-  "truncate": 3, "unicode_normalize": 2, "union": 2, "unique_by": 2, "unpack": 2, "update": 2,
-  "update_path": 3, "walk": 2, "with_entries": 2, "word_wrap": 2, "xor": 2, "zfill": 2
-}
-|
-
-# The built-in for `name`; a name that is not a built-in resolves to an
-# implementation that reports it as unknown.
-def _builtin_impl(name):
-  let impl = _builtin_lookup(name)
-  | if (impl != None): impl
-    else: fn(a0, a1, a2, n, value, env): error("Unknown function: " + name) end
-end
-
-# Evaluate a built-in function call.
-# args_vals is the list of already-evaluated argument values.
-def _eval_builtin(name, args_vals, value, env):
-  let n = len(args_vals)
-  | let impl = _builtin_impl(name)
-  | impl(if (n > 0): args_vals[0] else: value,
-      if (n > 1): args_vals[1] else: None,
-      if (n > 2): args_vals[2] else: None,
-      n, value, env)
-end
-
-# Call a user-defined function (def or fn closure) with a list of arg values.
-# Params are {name, default} pairs; a missing trailing arg falls back to its
-# default expression (evaluated in the call env built up so far, so later
-# defaults may reference earlier params) or None if there is no default.
-# Number of parameters without a default, counted once when the function is
-# compiled. A call with exactly one argument fewer gets the piped value as its
-# first argument, as in `10 | f()` for `def f(x): ...`.
-def _required_params(params):
-  len(filter(params, fn(p): p[:default] == None end))
-end
-
-def _call_user_fn(fn_val, supplied_args, value, env):
-  let params = fn_val[:params]
-  | let count = len(params)
-  | let args_vals = if (len(supplied_args) < count && fn_val[:req] == len(supplied_args) + 1): [value] + supplied_args
-    else: supplied_args
-  | let arg_count = len(args_vals)
-  | if (arg_count > count || (fn_val[:req] != None && arg_count < fn_val[:req])):
-      error("Invalid number of arguments in \"" + (if (fn_val[:name] == None): "" else: fn_val[:name]) +
-        "\", expected " + to_string(count) + ", got " + to_string(arg_count))
-  | if (count >= 8 && (arg_count >= count || (arg_count >= 64 && len(fn_val[:env]) >= 128))) do
-        # Supplied arguments form a prefix, so bind them in one pass. Missing
-        # arguments still use sequential set() calls: each default expression
-        # can read the bindings made by earlier defaults.
-        let supplied = if (arg_count < count): arg_count else: count
-        | let self_entry = if (fn_val[:name] == None): [] else: [[fn_val[:name], fn_val]]
-        | let bindings = foreach (i, range(0, supplied - 1)):
-            [params[i][:name], args_vals[i]]
-          end
-        | var call_env = dict(entries(fn_val[:env]) + self_entry + bindings)
-        | var i = supplied
-        | while (i < count):
-            let p = params[i]
-            | let arg_val = if (p[:default] != None): _call_default(fn_val, i, value, call_env)
-              else: None
-            | call_env = set(call_env, p[:name], arg_val)
-            | i += 1
-          end
-        | _call_body(fn_val, value, call_env)
-      end
-    else do
-        var call_env = fn_val[:env]
-        | if (fn_val[:name] != None):
-            call_env = _env_set(call_env, fn_val[:name], fn_val)
-        | var i = 0
-        | while (i < count):
-            let p = params[i]
-            | let arg_val = if (i < arg_count): args_vals[i]
-              elif (p[:default] != None): _call_default(fn_val, i, value, call_env)
-              else: None
-            | call_env = set(call_env, p[:name], arg_val)
-            | i += 1
-          end
-        | _call_body(fn_val, value, call_env)
-      end
-end
-
-# ── conversion operator (@) ─────────────────────────────────────────────────
-
-# real mq's atoms (`:h1`, `:base64`, ...) are a distinct Symbol runtime type
-# that the host `@` operator switches on; mqmq's own atom nodes evaluate to
-# plain strings instead, so `@` can't just delegate to the host operator for
-# symbol-style targets. Reimplemented from scratch using mq's own string /
-# hashing / encoding builtins so both `x @ :h1` and `x @ "#"` style targets
-# (mqmq atoms and real mq's plain-string targets alike) work the same way.
-def _is_url_or_path(s):
-  !is_empty(regex_match(s, "^(https?://|\\./|\\.\\./|/)"))
-end
-
-def _eval_convert(input, target):
-  let s = to_string(input)
-  | if (target == "h1" || target == "#"): "# " + s
-    elif (target == "h2" || target == "##"): "## " + s
-    elif (target == "h3" || target == "###"): "### " + s
-    elif (target == "h4" || target == "####"): "#### " + s
-    elif (target == "h5" || target == "#####"): "##### " + s
-    elif (target == "h6" || target == "######"): "###### " + s
-    elif (target == ">"): "> " + s
-    elif (target == "-"): "- " + s
-    elif (target == "~~"): "~~" + s + "~~"
-    elif (target == "**"): "**" + s + "**"
-    elif (target == "--"): "---"
-    elif (target == "base64"): base64(s)
-    elif (target == "md5"): md5(s)
-    elif (target == "sha256"): sha256(s)
-    elif (target == "uri"): url_encode(s)
-    elif (target == "urid"): url_decode(s)
-    elif (target == "html"): to_html(input)
-    elif (target == "text"): to_text(input)
-    elif (_is_url_or_path(target)): "[" + s + "](" + target + ")"
-    else: error("Invalid convert: " + to_string(target))
-end
-
-# ── binary operator evaluation ────────────────────────────────────────────────
-
-def _eval_bin(op, left_val, right_val):
-  if (op == "+"): left_val + right_val
-  elif (op == "-"): left_val - right_val
-  elif (op == "*"): left_val * right_val
-  elif (op == "/"): left_val / right_val
-  elif (op == "%"): left_val % right_val
-  elif (op == "=="): left_val == right_val
-  elif (op == "!="): left_val != right_val
-  elif (op == "<"): left_val < right_val
-  elif (op == "<="): left_val <= right_val
-  elif (op == ">"): left_val > right_val
-  elif (op == ">="): left_val >= right_val
-  elif (op == "&&"): left_val && right_val
-  elif (op == "||"): left_val || right_val
-  elif (op == "??"): if (left_val == None): right_val else: left_val
-  elif (op == "<<"): left_val << right_val
-  elif (op == ">>"): left_val >> right_val
-  elif (op == "=~"): is_regex_match(left_val, right_val)
-  elif (op == "!~"): is_not_regex_match(left_val, right_val)
-  elif (op == ".."): left_val..right_val
-  elif (op == "@"): _eval_convert(left_val, right_val)
-  else: error("Unknown binary operator: " + op)
 end
 
 # ── compilation to closures ───────────────────────────────────────────────────
@@ -1214,32 +95,12 @@ def _comp_const(v):
   [true, fn(value, env): v end]
 end
 
-# A built-in used as a value, e.g. `map(xs, len)` or `let f = to_string`: a
-# function value of up to three parameters that hands them to the built-in.
-let _BUILTIN_PARAMS = [{name: "a", default: None}, {name: "b", default: None}, {name: "c", default: None}]
-|
-
-def _builtin_value(name, env):
-  if (_builtin_lookup(name) == None): error("Unknown function: " + name)
-  else do
-    let impl = _builtin_impl(name)
-    | {kind: "fn", params: _BUILTIN_PARAMS, body: {kind: "builtin", name: name}, env: env,
-        dflt: [None, None, None], req: 1,
-        code: fn(value, call_env):
-          let a = call_env["a"]
-          | let b = call_env["b"]
-          | let c = call_env["c"]
-          | impl(a, b, c, if (c != None): 3 elif (b != None): 2 else: 1, value, call_env)
-        end}
-  end
-end
-
 # A name as a value: its binding, or a built-in as a function value.
 def _comp_ident(ast):
   let name = ast[:name]
   | [true, fn(value, env):
       let v = env[name]
-      | if (v == None && !has(env, name)): _builtin_value(name, env) else: v
+      | if (v == None && !has(env, name)): builtins::_builtin_value(name, env) else: v
     end]
 end
 
@@ -1249,9 +110,9 @@ def _comp_ident_stmt(ast):
   let name = ast[:name]
   | [true, fn(value, env):
       let v = env[name]
-      | if (v == None && !has(env, name)): _eval_builtin(name, [], value, env)
-        elif (is_dict(v) && v[:kind] == "fn" && (if (v[:req] == None): _required_params(v[:params]) else: v[:req]) <= 1):
-          _call_user_fn(v, [], value, env)
+      | if (v == None && !has(env, name)): builtins::_eval_builtin(name, [], value, env)
+        elif (is_dict(v) && v[:kind] == "fn" && (if (v[:req] == None): call::_required_params(v[:params]) else: v[:req]) <= 1):
+          call::_call_user_fn(v, [], value, env)
         else: v
     end]
 end
@@ -1263,61 +124,38 @@ end
 
 # ── calls ─────────────────────────────────────────────────────────────────────
 
-# A user function's value-only body code. Functions built by `fn`/`def` carry
-# theirs; one assembled by hand from AST nodes is compiled on first use.
-def _body_code(fn_val):
-  let run = fn_val[:code]
-  | if (run == None): _as_body(_comp_stmt(fn_val[:body])) else: run
-end
-
-# Value-only code for the default expression of the i-th parameter.
-def _default_code(fn_val, i):
-  let compiled = fn_val[:dflt]
-  | if (compiled == None): _as_v(_comp(fn_val[:params][i][:default])) else: compiled[i]
-end
-
-# Run a user function's body / a parameter's default expression.
-def _call_body(fn_val, value, env):
-  let run = _body_code(fn_val)
-  | run(value, env)
-end
-
-def _call_default(fn_val, i, value, env):
-  let run = _default_code(fn_val, i)
-  | run(value, env)
-end
-
 def _compile_defaults(params):
   foreach (p, params):
     if (p[:default] == None): None else: _as_body(_comp(p[:default]))
   end
 end
 
-# Call a user function with one already-evaluated argument. A one-parameter
-# function needs neither an argument array nor the general binding loop. The
-# recursive name binding precedes the parameter so a parameter can shadow it.
-def _call_user_fn1(fn_val, arg, value, env):
-  let params = fn_val[:params]
-  | if (len(params) == 1) do
-        let fn_name = fn_val[:name]
-        | let base_env = if (fn_name == None): fn_val[:env]
-          else: set(fn_val[:env], fn_name, fn_val)
-        | let run = fn_val[:code]
-        | let call_env = set(base_env, params[0][:name], arg)
-        | if (run == None): _call_body(fn_val, value, call_env)
-          else: run(value, call_env)
-      end
-    else:
-      _call_user_fn(fn_val, [arg], value, env)
-end
-
 # A call site resolves its built-in once, when compiled. At run time a user
 # function bound under the same name in env takes precedence. Calls of up to
 # three arguments pass them straight to the implementation without building
 # an argument array.
+# A call of a built-in that takes all its arguments, unless a function of that
+# name is defined.
+def _comp_variadic_call(ast, impl):
+  let name = ast[:name]
+  | let args = foreach (a, ast[:args]): _as_v(_comp(a)) end
+  | [true, fn(value, env):
+      let named = env[name]
+      | let args_vals = foreach (a, args): a(value, env) end
+      | if (named != None && has(named, "kind") && named[:kind] == "fn"):
+          call::_call_user_fn(named, args_vals, value, env)
+        else: impl(args_vals, value, env)
+    end]
+end
+
 def _comp_call(ast):
-  let named_arity = _RECEIVER_ARITY[ast[:name]]
-  | let arity = if (named_arity == None): _EXT_RECEIVER_ARITY[ast[:name]] else: named_arity
+  let variadic = builtins::_variadic_builtin(ast[:name], len(ast[:args]))
+  | if (variadic != None): _comp_variadic_call(ast, variadic)
+    else: _comp_builtin_call(ast)
+end
+
+def _comp_builtin_call(ast):
+  let arity = builtins::_RECEIVER_ARITY[ast[:name]]
   | if (arity != None && len(ast[:args]) == arity - 1): _comp_receiver_call(ast)
     else: _comp_direct_call(ast)
 end
@@ -1327,7 +165,7 @@ end
 # name still receives only the written arguments.
 def _comp_receiver_call(ast):
   let name = ast[:name]
-  | let impl = _builtin_impl(name)
+  | let impl = builtins::_builtin_impl(name)
   | let args = foreach (a, ast[:args]): _as_v(_comp(a)) end
   | if (len(args) == 1) do
       let a0 = args[0]
@@ -1335,7 +173,7 @@ def _comp_receiver_call(ast):
           let named = env[name]
           | let x = a0(value, env)
           | if (named != None && has(named, "kind") && named[:kind] == "fn"):
-              _call_user_fn1(named, x, value, env)
+              call::_call_user_fn1(named, x, value, env)
             else: impl(value, x, None, 2, value, env)
         end]
     end
@@ -1347,7 +185,7 @@ def _comp_receiver_call(ast):
           | let x = a0(value, env)
           | let y = a1(value, env)
           | if (named != None && has(named, "kind") && named[:kind] == "fn"):
-              _call_user_fn(named, [x, y], value, env)
+              call::_call_user_fn(named, [x, y], value, env)
             else: impl(value, x, y, 3, value, env)
         end]
     end
@@ -1360,21 +198,21 @@ def _comp_apply(ast):
   | [true, fn(value, env):
       let f = fc(value, env)
       | if (is_dict(f) && has(f, "kind") && f[:kind] == "fn"):
-          _call_user_fn(f, foreach (a, args): a(value, env) end, value, env)
+          call::_call_user_fn(f, foreach (a, args): a(value, env) end, value, env)
         else: error("Value is not callable")
     end]
 end
 
 def _comp_direct_call(ast):
   let name = ast[:name]
-  | let impl = _builtin_impl(name)
+  | let impl = builtins::_builtin_impl(name)
   | let args = foreach (a, ast[:args]): _as_v(_comp(a)) end
   | let n = len(args)
   | if (n == 0):
       [true, fn(value, env):
         let named = env[name]
         | if (named != None && has(named, "kind") && named[:kind] == "fn"):
-            _call_user_fn(named, [], value, env)
+            call::_call_user_fn(named, [], value, env)
           else: impl(value, None, None, 0, value, env)
       end]
     elif (n == 1) do
@@ -1383,7 +221,7 @@ def _comp_direct_call(ast):
             let named = env[name]
             | let x = a0(value, env)
             | if (named != None && has(named, "kind") && named[:kind] == "fn"):
-                _call_user_fn1(named, x, value, env)
+                call::_call_user_fn1(named, x, value, env)
               else: impl(x, None, None, 1, value, env)
           end]
       end
@@ -1395,7 +233,7 @@ def _comp_direct_call(ast):
             | let x = a0(value, env)
             | let y = a1(value, env)
             | if (named != None && has(named, "kind") && named[:kind] == "fn"):
-                _call_user_fn(named, [x, y], value, env)
+                call::_call_user_fn(named, [x, y], value, env)
               else: impl(x, y, None, 2, value, env)
           end]
       end
@@ -1409,7 +247,7 @@ def _comp_direct_call(ast):
             | let y = a1(value, env)
             | let z = a2(value, env)
             | if (named != None && has(named, "kind") && named[:kind] == "fn"):
-                _call_user_fn(named, [x, y, z], value, env)
+                call::_call_user_fn(named, [x, y, z], value, env)
               else: impl(x, y, z, 3, value, env)
           end]
       end
@@ -1418,7 +256,7 @@ def _comp_direct_call(ast):
         let named = env[name]
         | let args_vals = foreach (a, args): a(value, env) end
         | if (named != None && has(named, "kind") && named[:kind] == "fn"):
-            _call_user_fn(named, args_vals, value, env)
+            call::_call_user_fn(named, args_vals, value, env)
           else: impl(args_vals[0], args_vals[1], args_vals[2], n, value, env)
       end]
 end
@@ -1442,19 +280,19 @@ def _bin_v(op, l, r):
   elif (op == "&&"):
     fn(value, env):
       let lv = l(value, env)
-      | if (!lv): false else: _eval_bin(op, lv, r(value, env))
+      | if (!lv): false else: ops::_eval_bin(op, lv, r(value, env))
     end
   elif (op == "||"):
     fn(value, env):
       let lv = l(value, env)
-      | if (lv): lv else: _eval_bin(op, lv, r(value, env))
+      | if (lv): lv else: ops::_eval_bin(op, lv, r(value, env))
     end
   elif (op == "??"):
     fn(value, env):
       let lv = l(value, env)
-      | if (lv != None): lv else: _eval_bin(op, lv, r(value, env))
+      | if (lv != None): lv else: ops::_eval_bin(op, lv, r(value, env))
     end
-  else: fn(value, env): _eval_bin(op, l(value, env), r(value, env)) end
+  else: fn(value, env): ops::_eval_bin(op, l(value, env), r(value, env)) end
 end
 
 # Peel a left-associated chain of "bin" nodes into its first operand and an
@@ -1477,7 +315,7 @@ def _unroll_bin(ast):
 end
 
 # Value-only code for `left OP <number>` where OP is an eager operator (one
-# of _ITEM_LITERAL_BIN_OPS): the literal is read from the AST once, so the
+# of ops::_ITEM_LITERAL_BIN_OPS): the literal is read from the AST once, so the
 # right operand costs no call.
 def _bin_v_const(op, l, r):
   if (op == "+"): fn(value, env): l(value, env) + r end
@@ -1503,7 +341,7 @@ def _comp_bin(ast):
         let lc = _comp(left)
         | let rc = _comp(ast[:right])
         | let op = ast[:op]
-        | if (lc[0] && rc[0] && ast[:right][:kind] == "num" && _ITEM_LITERAL_BIN_OPS[op]):
+        | if (lc[0] && rc[0] && ast[:right][:kind] == "num" && ops::_ITEM_LITERAL_BIN_OPS[op]):
             [true, _bin_v_const(op, lc[1], ast[:right][:val])]
           elif (lc[0] && rc[0]):
             [true, _bin_v(op, lc[1], rc[1])]
@@ -1520,11 +358,11 @@ def _comp_bin(ast):
                     elif (op == "&&" && !lv): {val: false, env: lr[:env]}
                     elif (op == "||" && lv): {val: lv, env: lr[:env]}
                     elif (op == "??" && lv != None): {val: lv, env: lr[:env]}
-                    elif (rpure): {val: _eval_bin(op, lv, rrun(value, lr[:env])), env: lr[:env]}
+                    elif (rpure): {val: ops::_eval_bin(op, lv, rrun(value, lr[:env])), env: lr[:env]}
                     else do
                         let rr = rrun(value, lr[:env])
                         | if (_ctrl(rr) != "none"): rr
-                          else: {val: _eval_bin(op, lv, rr[:val]), env: rr[:env]}
+                          else: {val: ops::_eval_bin(op, lv, rr[:val]), env: rr[:env]}
                       end
                 end]
             end
@@ -1562,7 +400,7 @@ def _comp_bin_chain(first_ast, stage_asts):
                   else do
                       let rv = if (st[2]): st[3] else: st[3](value, env)
                       | if (op == "+"): acc = acc + rv
-                        else: acc = _eval_bin(op, acc, rv)
+                        else: acc = ops::_eval_bin(op, acc, rv)
                     end
                 | i += 1
               end
@@ -1585,13 +423,13 @@ def _comp_bin_chain(first_ast, stage_asts):
                   elif (op == "??" && acc != None): None
                   elif (st[1]) do
                       let rv = if (st[2]): st[3] else: st[3](value, cur_env)
-                      | acc = _eval_bin(op, acc, rv)
+                      | acc = ops::_eval_bin(op, acc, rv)
                     end
                   else do
                       let rr = st[3](value, cur_env)
                       | if (_ctrl(rr) != "none"): signal = rr
                         else do
-                          acc = _eval_bin(op, acc, rr[:val])
+                          acc = ops::_eval_bin(op, acc, rr[:val])
                           | cur_env = rr[:env]
                         end
                     end
@@ -1640,11 +478,22 @@ def _comp_idx(ast):
       end
 end
 
+# `x.key` reads a dict key, or an attribute of a Markdown node.
+def _dot_get(base, key):
+  if (is_markdown(base)): attr(base, key) else: base[key]
+end
+
 def _comp_dkey(ast):
   let bc = _comp(ast[:base])
   | let key = ast[:key]
   | let b = bc[1]
-  | if (bc[0]): [true, fn(value, env): b(value, env)[key] end]
+  | if (ast[:dot] == true && bc[0]): [true, fn(value, env): _dot_get(b(value, env), key) end]
+    elif (ast[:dot] == true):
+      [false, fn(value, env):
+        let br = b(value, env)
+        | {val: _dot_get(br[:val], key), env: br[:env]}
+      end]
+    elif (bc[0]): [true, fn(value, env): b(value, env)[key] end]
     else:
       [false, fn(value, env):
         let br = b(value, env)
@@ -1720,11 +569,77 @@ def _literal(ast):
     else: [false, None]
 end
 
+# `import` / `include`, with or without a binding of its value.
+def _is_import(ast):
+  ast[:kind] == "import" || (ast[:kind] == "let" && ast[:val][:kind] == "import")
+end
+
 # Elements are evaluated for their value alone: a literal exports no bindings.
+# Only the modules imported by an element reach the other elements and the code
+# after the literal.
 def _comp_arr(ast):
   let lit = _literal(ast)
   | if (lit[0]): _comp_const(lit[1])
-    else: _comp_arr_items(ast)
+    elif (any(ast[:items], _is_import)): _comp_arr_imports(ast)
+    else: _comp_arr_values(ast)
+end
+
+def _comp_arr_imports(ast):
+  let imports = foreach (a, ast[:items]):
+    if (!_is_import(a)): continue
+    else: _as_x(_comp_import(if (a[:kind] == "let"): a[:val] else: a))
+  end
+  | let items = _comp_arr_values(ast)[1]
+  | [false, fn(value, env):
+      var cur_env = env
+      | foreach (run, imports): cur_env = run(value, cur_env)[:env] end
+      | {val: items(value, cur_env), env: cur_env}
+    end]
+end
+
+def _comp_arr_values(ast):
+  if (_has_spread(ast)): _comp_arr_spread(ast) else: _comp_arr_items(ast)
+end
+
+# The elements a `...x` contributes to an array literal, or a dict's entries to
+# a dict literal.
+def _spread_items(v):
+  if (v == None): [] elif (is_array(v)): v else: error("Invalid types for \"array\", got " + type(v))
+end
+
+def _spread_entries(v):
+  if (v == None): [] elif (is_dict(v)): entries(v) else: error("Invalid types for \"dict\", got " + type(v))
+end
+
+def _comp_arr_spread(ast):
+  let parts = foreach (a, ast[:items]):
+    if (a[:kind] == "spread"): [true, _as_v(_comp(a[:expr]))] else: [false, _as_v(_comp(a))]
+  end
+  | [true, fn(value, env):
+      var out = []
+      | foreach (p, parts):
+          out += if (p[0]): _spread_items(p[1](value, env)) else: [p[1](value, env)]
+        end
+      | out
+    end]
+end
+
+def _comp_dict_spread(ast):
+  let parts = foreach (p, ast[:pairs]):
+    if (p[:key][:kind] == "spread"): [None, _as_v(_comp(p[:val]))] else: [_as_v(_comp(p[:key])), _as_v(_comp(p[:val]))]
+  end
+  | [true, fn(value, env):
+      var out = []
+      | foreach (p, parts):
+          out += if (p[0] == None): _spread_entries(p[1](value, env)) else: [[p[0](value, env), p[1](value, env)]]
+        end
+      | dict(out)
+    end]
+end
+
+def _has_spread(ast):
+  if (ast[:kind] == "arr"): any(ast[:items], fn(a): a[:kind] == "spread" end)
+  else: any(ast[:pairs], fn(p): p[:key][:kind] == "spread" end)
 end
 
 def _comp_arr_items(ast):
@@ -1755,6 +670,7 @@ end
 def _comp_dict(ast):
   let lit = _literal(ast)
   | if (lit[0]): _comp_const(lit[1])
+    elif (_has_spread(ast)): _comp_dict_spread(ast)
     else: _comp_dict_pairs(ast)
 end
 
@@ -1976,19 +892,8 @@ def _comp_destructure(ast):
   | [false, fn(value, env):
       let vr = vx(value, env)
       | if (_ctrl(vr) != "none"): vr
-        else: {val: value, env: _destructure(pattern, vr[:val], vr[:env])}
+        else: {val: value, env: pattern::_destructure(pattern, vr[:val], vr[:env])}
     end]
-end
-
-def _assign_value(op, cur_val, v):
-  if (op == "="): v
-  elif (op == "+="): cur_val + v
-  elif (op == "-="): cur_val - v
-  elif (op == "*="): cur_val * v
-  elif (op == "/="): cur_val / v
-  elif (op == "%="): cur_val % v
-  elif (op == "//="): floor(cur_val / v)
-  else: v
 end
 
 def _comp_assign(ast):
@@ -1998,7 +903,7 @@ def _comp_assign(ast):
   | let run = vc[1]
   | if (vc[0]):
       [false, fn(value, env):
-        let nv = _assign_value(op, env[name], run(value, env))
+        let nv = ops::_assign_value(op, env[name], run(value, env))
         | {val: value, env: set(env, name, nv)}
       end]
     else:
@@ -2006,7 +911,7 @@ def _comp_assign(ast):
         let vr = run(value, env)
         | if (_ctrl(vr) != "none"): vr
           else do
-            let nv = _assign_value(op, env[name], vr[:val])
+            let nv = ops::_assign_value(op, env[name], vr[:val])
             | {val: value, env: set(vr[:env], name, nv)}
           end
       end]
@@ -2045,7 +950,7 @@ def _comp_assign_path(ast):
       | if (_ctrl(vr) != "none"): vr
         else do
           let base = env[name]
-          | let nv = _assign_value(op, _path_get(base, keys), vr[:val])
+          | let nv = ops::_assign_value(op, _path_get(base, keys), vr[:val])
           | {val: value, env: set(vr[:env], name, _path_set(base, keys, 0, nv))}
         end
     end]
@@ -2053,28 +958,26 @@ end
 
 # ── functions ─────────────────────────────────────────────────────────────────
 
-def _comp_fn(ast):
+# The function value of a `fn` / `def` node, built when the node runs.
+def _comp_closure(ast, name):
   let params = ast[:params]
   | let body = ast[:body]
   | let run = _as_body(_comp_stmt(body))
   | let dflt = _compile_defaults(params)
-  | let req = _required_params(params)
-  | [true, fn(value, env):
-      {kind: "fn", params: params, body: body, env: env, code: run, dflt: dflt, req: req}
-    end]
+  | let req = call::_required_params(params)
+  | let rest = !is_empty(params) && last(params)[:rest] == true
+  | fn(env): {kind: "fn", name: name, params: params, body: body, env: env, code: run, dflt: dflt, req: req, rest: rest} end
+end
+
+def _comp_fn(ast):
+  let make = _comp_closure(ast, None)
+  | [true, fn(value, env): make(env) end]
 end
 
 def _comp_def(ast):
   let name = ast[:name]
-  | let params = ast[:params]
-  | let body = ast[:body]
-  | let run = _as_body(_comp_stmt(body))
-  | let dflt = _compile_defaults(params)
-  | let req = _required_params(params)
-  | [false, fn(value, env):
-      let fn_val = {kind: "fn", name: name, params: params, body: body, env: env, code: run, dflt: dflt, req: req}
-      | {val: value, env: set(env, name, fn_val)}
-    end]
+  | let make = _comp_closure(ast, name)
+  | [false, fn(value, env): {val: value, env: set(env, name, make(env))} end]
 end
 
 # module name: body -- the body's new bindings are exposed as "name::binding".
@@ -2093,14 +996,26 @@ def _comp_module(ast):
       | let inner = bx(value, env)
       | let after_keys = keys(inner[:env])
       | let new_keys = after_keys[orig_len:len(after_keys)]
-      | var new_env = env
+      # Imports in the body stay available after the module, under their own names.
+      | let imports = inner[:env][builtins::_IMPORTS]
+      | var new_env = if (imports == None): env else: set(env, builtins::_IMPORTS, imports)
       | var i = 0
       | while (i < len(new_keys)):
-          new_env = set(new_env, name + "::" + new_keys[i], inner[:env][new_keys[i]])
+          if (new_keys[i] != builtins::_IMPORTS):
+            new_env = set(new_env, name + "::" + new_keys[i], inner[:env][new_keys[i]])
           | i += 1
         end
       | {val: value, env: new_env}
     end]
+end
+
+# `import` / `include`: the module's functions become available in the scope
+# where it runs, and the value passes through. A module that is not supported
+# only shows once one of its functions is called.
+def _comp_import(ast):
+  let added = builtins::_import_entries(ast["module"], ast[:prefix])
+  | if (len(added) == 0): [true, fn(value, env): value end]
+    else: [false, fn(value, env): {val: value, env: builtins::_add_imports(env, added)} end]
 end
 
 # ── control flow ──────────────────────────────────────────────────────────────
@@ -2179,7 +1094,7 @@ end
 # for `while` / `until`, but the value reaching the `break` for `loop`.
 def _comp_cond_loop(ast, stop_when_true):
   let is_loop = ast[:kind] == "loop"
-  | if (!is_loop && _signals(ast[:cond])): _comp_cond_loop_signalling_cond(ast, stop_when_true)
+  | if (!is_loop && lift::_signals(ast[:cond])): _comp_cond_loop_signalling_cond(ast, stop_when_true)
     else: _comp_cond_loop_plain(ast, stop_when_true)
 end
 
@@ -2187,7 +1102,7 @@ end
 # enclosing loop, so this loop ends with it as its own result.
 def _comp_cond_loop_signalling_cond(ast, stop_when_true):
   let condx = _as_x(_comp(ast[:cond]))
-  | let bx = _as_x(_comp_stmt(_prepare(ast[:body])))
+  | let bx = _as_x(_comp_stmt(lift::_prepare(ast[:body])))
   | [false, fn(value, env):
       var cur_env = env
       | var cur_val = value
@@ -2223,7 +1138,7 @@ end
 def _comp_cond_loop_plain(ast, stop_when_true):
   let is_loop = ast[:kind] == "loop"
   | let cond = if (is_loop): fn(value, env): true end else: _as_body(_comp(ast[:cond]))
-  | let bc = _comp_stmt(_prepare(ast[:body]))
+  | let bc = _comp_stmt(lift::_prepare(ast[:body]))
   | let body = bc[1]
   | if (bc[0]):
       # A pure body can neither bind nor signal, so only the value advances.
@@ -2274,19 +1189,11 @@ end
 # inside the host foreach genuinely stops iterating (not just a cheap
 # per-item skip), so it also short-circuits the interpreted loop for free.
 
-# A body of the form `item OP <number>` reads only its parameter. Its
-# evaluation needs no per-item environment binding for eager operators.
-def _is_item_literal_bin(body, name):
-  body[:kind] == "bin" && body[:left][:kind] == "ident" &&
-  body[:left][:name] == name && body[:right][:kind] == "num" &&
-    _ITEM_LITERAL_BIN_OPS[body[:op]]
-end
-
 # Apply `item OP literal` to every item and bind the final item once after
 # collecting results, instead of copying the environment for every item.
 def _foreach_literal_bin(iter_var, iter_val, op, right, env):
   let results = foreach (item, iter_val):
-    _eval_bin(op, item, right)
+    ops::_eval_bin(op, item, right)
   end
   | {val: results, env: if (len(iter_val) == 0): env else: set(env, iter_var, last(iter_val))}
 end
@@ -2331,7 +1238,7 @@ end
 
 def _comp_foreach(ast):
   let iter_var = ast[:iter_var]
-  | let body = _prepare(ast[:body])
+  | let body = lift::_prepare(ast[:body])
   | let body_kind = body[:kind]
   | let ic = _as_body(_comp(ast[:iter]))
   | let bc = _comp_stmt(body)
@@ -2342,7 +1249,7 @@ def _comp_foreach(ast):
   # lookup instead.
   | let identity = body_kind == "dot" || body_kind == "self"
   | let item_body = body_kind == "ident" && body[:name] == iter_var
-  | let lit_bin = _is_item_literal_bin(body, iter_var)
+  | let lit_bin = ops::_is_item_literal_bin(body, iter_var)
   | let lit_op = if (lit_bin): body[:op] else: None
   | let lit_right = if (lit_bin): body[:right][:val] else: None
   | [false, fn(value, env):
@@ -2367,7 +1274,7 @@ def _comp_match(ast):
       let pattern = arm[:pattern]
       | let literal = if (pattern[:kind] == "litpat"): pattern[:val] else: None
       | let literal_kind = if (literal == None): None else: literal[:kind]
-      | let guard_signals = arm[:guard] != None && _signals(arm[:guard])
+      | let guard_signals = arm[:guard] != None && lift::_signals(arm[:guard])
       | let direct = literal_kind == "num" || literal_kind == "str" || literal_kind == "bool" || literal_kind == "none"
       | {
           pattern: pattern,
@@ -2391,7 +1298,7 @@ def _comp_match(ast):
           | let guard = arm[:guard]
           | if (arm[:gx] != None) do
                 # A guard that can signal leaves the match with the signal.
-                let mr = _match_pattern(arm[:pattern], matchval, match_env)
+                let mr = pattern::_match_pattern(arm[:pattern], matchval, match_env)
                 | if (mr[:matched]) do
                       let gr = arm[:gx](value, mr[:env])
                       | if (_ctrl(gr) != "none"): signal = gr
@@ -2403,7 +1310,7 @@ def _comp_match(ast):
                   result = arm[:body](value, match_env)
               end
             else do
-                let mr = _match_pattern(arm[:pattern], matchval, match_env)
+                let mr = pattern::_match_pattern(arm[:pattern], matchval, match_env)
                 | if (mr[:matched] && (guard == None || guard(value, mr[:env]))):
                     result = arm[:body](value, mr[:env])
               end
@@ -2413,275 +1320,6 @@ def _comp_match(ast):
         elif (result == None): error("No match arm matched")
         else: result
     end]
-end
-
-# ── break / continue inside an operand ───────────────────────────────────────
-#
-# A signal raised in the middle of an expression, as in `[if (c): break else:
-# x, 9]` or `len(if (c): continue else: x)`, must reach the enclosing loop. Only
-# statement positions (pipe stages, branches, `do` / `try` bodies) pass a signal
-# on, so before compiling, a program that contains `break` or `continue` is
-# rewritten: an operand that can signal is evaluated first into a temporary and
-# the operator is applied to the temporary. A `hoist` node performs that
-# evaluation and returns the signal as soon as one is raised.
-
-def _is_signal_kind(k):
-  k == "break" || k == "continue"
-end
-
-# True when the AST holds a break or continue anywhere.
-def _has_ctrl(x):
-  if (is_array(x)) do
-      var found = false
-      | var i = 0
-      | let n = len(x)
-      | while (!found && i < n):
-          found = _has_ctrl(x[i])
-          | i += 1
-        end
-      | found
-    end
-  elif (is_dict(x)) do
-      let k = x[:kind]
-      | if (k == "break" || k == "continue"): true
-        else do
-          let vs = values(x)
-          | var found = false
-          | var i = 0
-          | let n = len(vs)
-          | while (!found && i < n):
-              found = _has_ctrl(vs[i])
-              | i += 1
-            end
-          | found
-        end
-    end
-  else: false
-end
-
-# True when evaluating the node can return a break or continue signal.
-def _signals(n):
-  let k = n[:kind]
-  | if (k == "break" || k == "continue" || k == "hoist"): true
-    elif (k == "pipe"): len(filter(n[:stages], fn(c): _signals(c) end)) > 0
-    elif (k == "if") do
-        _signals(n[:then]) || (n[:else_br] != None && _signals(n[:else_br])) ||
-          len(filter(if (n[:elifs] == None): [] else: n[:elifs], fn(e): _signals(e[:body]) end)) > 0
-      end
-    elif (k == "bin"): _is_lazy_op(n[:op]) && _signals(n[:right])
-    elif (k == "bin_chain"):
-      len(filter(n[:stages], fn(st): _is_lazy_op(st[:op]) && _signals(st[:right]) end)) > 0
-    elif (k == "while" || k == "until"): _signals(n[:cond])
-    elif (k == "unless" || k == "do"): _signals(n[:body])
-    elif (k == "try"): _signals(n[:body]) || _signals(n[:catch_body])
-    elif (k == "match") do
-        len(filter(n[:arms], fn(a): _signals(a[:body]) || (a[:guard] != None && _signals(a[:guard])) end)) > 0
-      end
-    else: false
-end
-
-# Leaves read no state a sibling could change, so they never need hoisting.
-def _is_leaf_kind(k):
-  k == "num" || k == "str" || k == "bool" || k == "none" || k == "atom" ||
-    k == "ident" || k == "self" || k == "dot" || k == "nodes" || k == "sel"
-end
-
-def _hoist_name(depth, i):
-  "%h" + to_string(depth) + "_" + to_string(i)
-end
-
-# Operands evaluated in order. Everything up to the last one that can signal is
-# evaluated ahead of the operator, in its original order.
-# Returns {items: operands with temporaries in place, binds: [{name, expr}]}.
-def _hoist_items(items, depth):
-  var last = -1
-  | var i = 0
-  | foreach (item, items):
-      if (item != None && _signals(item)): last = i
-      | i += 1
-    end
-  | if (last < 0): {items: items, binds: []}
-    else do
-      var binds = []
-      | var idx = 0
-      | let out = foreach (item, items):
-          let at = idx
-          | idx += 1
-          | if (at > last || item == None || _is_leaf_kind(item[:kind])): item
-            else do
-              let name = _hoist_name(depth, at)
-              | binds += [{name: name, expr: item}]
-              | {kind: "ident", name: name}
-            end
-        end
-      | {items: out, binds: binds}
-    end
-end
-
-def _hoisted(binds, body):
-  if (len(binds) == 0): body else: {kind: "hoist", binds: binds, body: body}
-end
-
-def _is_lazy_op(op):
-  op == "&&" || op == "||" || op == "??"
-end
-
-# Rewrite one node whose children are already rewritten.
-def _lift_node(n, depth):
-  let k = n[:kind]
-  | if (k == "call") do
-      let h = _hoist_items(n[:args], depth)
-      | _hoisted(h[:binds], set(n, "args", h[:items]))
-    end
-    elif (k == "apply") do
-        let h = _hoist_items([n[:callee]] + n[:args], depth)
-        | var at = -1
-        | let args = foreach (a, h[:items]):
-            at += 1
-            | if (at == 0): continue else: a
-          end
-        | _hoisted(h[:binds], set(set(n, "callee", h[:items][0]), "args", args))
-      end
-    elif (k == "arr") do
-        let h = _hoist_items(n[:items], depth)
-        | _hoisted(h[:binds], set(n, "items", h[:items]))
-      end
-    elif (k == "dict") do
-        let h = _hoist_items(foreach (p, n[:pairs]): p[:val] end, depth)
-        | var at = -1
-        | let pairs = foreach (p, n[:pairs]):
-            at += 1
-            | set(p, "val", h[:items][at])
-          end
-        | _hoisted(h[:binds], set(n, "pairs", pairs))
-      end
-    elif (k == "bin") do
-        if (_is_lazy_op(n[:op])) do
-            let h = _hoist_items([n[:left]], depth)
-            | _hoisted(h[:binds], set(n, "left", h[:items][0]))
-          end
-        else do
-            let h = _hoist_items([n[:left], n[:right]], depth)
-            | _hoisted(h[:binds], set(set(n, "left", h[:items][0]), "right", h[:items][1]))
-          end
-      end
-    elif (k == "bin_chain") do
-        # Operands up to the first short-circuit operator, whose right side is lazy.
-        let total = len(n[:stages])
-        | var eager = total
-        | var j = 0
-        | foreach (st, n[:stages]):
-            if (eager == total && _is_lazy_op(st[:op])): eager = j
-            | j += 1
-          end
-        | var seen = 0
-        | let rights = foreach (st, n[:stages]):
-            seen += 1
-            | if (seen > eager): continue else: st[:right]
-          end
-        | let h = _hoist_items([n[:first]] + rights, depth)
-        | var at = 0
-        | let stages = foreach (st, n[:stages]):
-            at += 1
-            | if (at <= eager): set(st, "right", h[:items][at]) else: st
-          end
-        | _hoisted(h[:binds], set(set(n, "first", h[:items][0]), "stages", stages))
-      end
-    elif (k == "un") do
-        let h = _hoist_items([n[:expr]], depth)
-        | _hoisted(h[:binds], set(n, "expr", h[:items][0]))
-      end
-    elif (k == "idx") do
-        let h = _hoist_items([n[:base], n[:index]], depth)
-        | _hoisted(h[:binds], set(set(n, "base", h[:items][0]), "index", h[:items][1]))
-      end
-    elif (k == "dkey") do
-        let h = _hoist_items([n[:base]], depth)
-        | _hoisted(h[:binds], set(n, "base", h[:items][0]))
-      end
-    elif (k == "slice") do
-        let h = _hoist_items([n[:base], n[:from], n[:to]], depth)
-        | _hoisted(h[:binds], set(set(set(n, "base", h[:items][0]), "from", h[:items][1]), "to", h[:items][2]))
-      end
-    elif (k == "interp") do
-        let exprs = foreach (sg, n[:segs]):
-            if (sg[:kind] == "expr"): sg[:node] else: None
-          end
-        | let h = _hoist_items(exprs, depth)
-        | var at = -1
-        | let segs = foreach (sg, n[:segs]):
-            at += 1
-            | if (sg[:kind] == "expr"): set(sg, "node", h[:items][at]) else: sg
-          end
-        | _hoisted(h[:binds], set(n, "segs", segs))
-      end
-    elif (k == "let" || k == "var" || k == "assign" || k == "assign_path" || k == "let_destructure" || k == "var_destructure" || k == "break") do
-        if (n[:val] == None): n
-        else do
-            let h = _hoist_items([n[:val]], depth)
-            | _hoisted(h[:binds], set(n, "val", h[:items][0]))
-          end
-      end
-    elif (k == "unless") do
-        let h = _hoist_items([n[:cond]], depth)
-        | _hoisted(h[:binds], set(n, "cond", h[:items][0]))
-      end
-    elif (k == "if") do
-        let elifs = if (n[:elifs] == None): [] else: n[:elifs]
-        | var split = -1
-        | var j = 0
-        | foreach (e, elifs):
-            if (split < 0 && _signals(e[:cond])): split = j
-            | j += 1
-          end
-        | if (split < 0) do
-              let h = _hoist_items([n[:cond]], depth)
-              | _hoisted(h[:binds], set(n, "cond", h[:items][0]))
-            end
-          else do
-              # `elif` conditions run only when the earlier ones fail, so the
-              # rest of the chain moves into the `else` of a nested `if`.
-              var at = -1
-              | let before = foreach (e, elifs):
-                  at += 1
-                  | if (at >= split): continue else: e
-                end
-              | at = -1
-              | let after = foreach (e, elifs):
-                  at += 1
-                  | if (at <= split): continue else: e
-                end
-              | let inner = _lift_node({kind: "if", cond: elifs[split][:cond], then: elifs[split][:body],
-                  elifs: after, else_br: n[:else_br]}, depth + 1)
-              | _lift_node({kind: "if", cond: n[:cond], then: n[:then], elifs: before, else_br: inner}, depth)
-            end
-      end
-    elif (k == "foreach") do
-        let h = _hoist_items([n[:iter]], depth)
-        | _hoisted(h[:binds], set(n, "iter", h[:items][0]))
-      end
-    elif (k == "match") do
-        let h = _hoist_items([n[:val]], depth)
-        | _hoisted(h[:binds], set(n, "val", h[:items][0]))
-      end
-    else: n
-end
-
-# Rewrite every node of the tree, children first. `depth` keeps temporaries of
-# nested rewrites apart.
-def _lift_tree(x, depth):
-  if (is_array(x)): map(x, fn(item): _lift_tree(item, depth + 1) end)
-  elif (is_dict(x)) do
-      let rebuilt = dict(map(entries(x), fn(e): [e[0], _lift_tree(e[1], depth + 1)] end))
-      | if (x[:kind] == None): rebuilt else: _lift_node(rebuilt, depth)
-    end
-  else: x
-end
-
-# The AST of a loop body to compile: unchanged unless it holds a break or
-# continue. Lifting is idempotent, so an inner loop of a lifted body is a no-op.
-def _prepare(ast):
-  if (_has_ctrl(ast)): _lift_tree(ast, 0) else: ast
 end
 
 # Evaluate `binds` in order, then the body with the results bound. A signal
@@ -2722,15 +1360,12 @@ def _comp(ast):
     elif (k == "if"): _comp_if(ast)
     elif (k == "self" || k == "dot"): [true, fn(value, env): value end]
     elif (k == "none"): _comp_const(None)
+    elif (k == "bytes"): _comp_const(from_hex(ast[:val]))
     elif (k == "atom"): _comp_const(ast[:name])
     elif (k == "nodes"): [true, fn(value, env): env["__nodes__"] end]
     elif (k == "sel") do
-        let name = ast[:name]
-        | let pred = _sel_pred(name)
-        | let host = if (pred == None): _host_selector(name) else: None
-        | if (pred != None): [true, fn(value, env): _apply_sel(pred, value) end]
-          elif (host != None): [true, fn(value, env): _apply_host_sel(host, value) end]
-          else: [true, fn(value, env): error("Unknown selector: ." + name) end]
+        let select = selectors::compile_selector(ast[:name])
+        | [true, fn(value, env): select(value) end]
       end
     elif (k == "un"): _comp_un(ast)
     elif (k == "arr"): _comp_arr(ast)
@@ -2757,6 +1392,7 @@ def _comp(ast):
     elif (k == "trysuppress"): _comp_trysuppress(ast)
     elif (k == "match"): _comp_match(ast)
     elif (k == "module"): _comp_module(ast)
+    elif (k == "import"): _comp_import(ast)
     else: [true, fn(value, env): error("Unknown AST kind: " + to_string(k)) end]
 end
 
